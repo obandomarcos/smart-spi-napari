@@ -1,0 +1,57 @@
+name: smart-2pm-napari
+display_name: SMART-2PM
+# use 'hidden' to remove plugin from napari hub search results
+visibility: public
+# see https://napari.org/stable/plugins/manifest.html for valid categories
+categories: ["Annotation", "Segmentation", "Acquisition"]
+contributions:
+  commands:
+    - id: smart-2pm-napari.get_reader
+      python_name: smart_2pm_napari._reader:napari_get_reader
+      title: Open data with SMART-2PM
+    - id: smart-2pm-napari.write_multiple
+      python_name: smart_2pm_napari._writer:write_multiple
+      title: Save multi-layer data with SMART-2PM
+    - id: smart-2pm-napari.write_single_image
+      python_name: smart_2pm_napari._writer:write_single_image
+      title: Save image data with SMART-2PM
+    - id: smart-2pm-napari.make_sample_data
+      python_name: smart_2pm_napari._sample_data:make_sample_data
+      title: Load sample data from SMART-2PM
+    - id: smart-2pm-napari.make_container_widget
+      python_name: smart_2pm_napari:ImageThreshold
+      title: Make threshold Container widget
+    - id: smart-2pm-napari.make_magic_widget
+      python_name: smart_2pm_napari:threshold_magic_widget
+      title: Make threshold magic widget
+    - id: smart-2pm-napari.make_function_widget
+      python_name: smart_2pm_napari:threshold_autogenerate_widget
+      title: Make threshold function widget
+    - id: smart-2pm-napari.make_qwidget
+      python_name: smart_2pm_napari:ExampleQWidget
+      title: Make example QWidget
+  readers:
+    - command: smart-2pm-napari.get_reader
+      accepts_directories: false
+      filename_patterns: ['*.npy']
+  writers:
+    - command: smart-2pm-napari.write_multiple
+      layer_types: ['image*','labels*']
+      filename_extensions: []
+    - command: smart-2pm-napari.write_single_image
+      layer_types: ['image']
+      filename_extensions: ['.npy']
+  sample_data:
+    - command: smart-2pm-napari.make_sample_data
+      display_name: SMART-2PM
+      key: unique_id.1
+  widgets:
+    - command: smart-2pm-napari.make_container_widget
+      display_name: Container Threshold
+    - command: smart-2pm-napari.make_magic_widget
+      display_name: Magic Threshold
+    - command: smart-2pm-napari.make_function_widget
+      autogenerate: true
+      display_name: Autogenerate Threshold
+    - command: smart-2pm-napari.make_qwidget
+      display_name: Example QWidget
