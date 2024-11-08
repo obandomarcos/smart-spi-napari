@@ -31,6 +31,14 @@ import threading
 import numpy as np
 from queue import Queue
 
+class Order_modes(Enum):
+    N_4 = 4
+    N_8 = 8
+    N_16 = 16
+    N_32 = 32
+    N_64 = 64
+    N_128 = 128
+
 class AcquisitionProcessor:
 
     def __init__(self):
@@ -43,15 +51,16 @@ class AcquisitionProcessor:
         self.number_of_patterns = 256
         self.starting_pattern = 0
         self.drop_samples = 2
+        self.load_patterns = True
         self.dmd1 = DMDVialux()         # DMD
+        self.patterns_folder = "."
 
         self.set_acquisition_process()
-
-    def set_acquisition_process(self):
+        
 
         self.p = CSpattern('hadamard', self.pattern_size) 
         self.p.ConvertToPosNeg() 
-        #p.saveMmatrix2('mat')
+        # self.p.saveMmatrix2('mat')
         #p.stack[p.stack<0] = 0
 
         self.p.resample([350,350])
@@ -62,8 +71,12 @@ class AcquisitionProcessor:
         y = int(yc-self.p.stack.shape[1]/2)
         self.p.padToFitDim3([1024,768],[x,y])
         #p.completeBank()
-        self.p.PermuteStack() # set stack in format [NumFrames,Y,X] as required by the dmd
-        #p.ShowMmatrix()
+        self.p.PermuteStack()
+
+    def set_acquisition_process(self):
+
+        if self.load_patterns == True:
+            print(self.patterns_folder)
         
     def nidaq_acquire(self, data):
     
