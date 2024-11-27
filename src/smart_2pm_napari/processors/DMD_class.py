@@ -35,7 +35,7 @@ class StartLoopThread(QThread):
                 if self.core.stopLoop == True:
                     self.core.stopLoop = False
                     self.core.isLoop = False
-                    self.core.DMD.Halt()
+                    # self.core.DMD.Halt()
                     return
                 else:
                     #print('Loop: numRep = '+str(self.numRepsPatt)+'; numPattern = '+str(j))
@@ -334,14 +334,14 @@ class DMDVialux:
                 self.errHandler('Function: loadImages', 'ERROR: unkonwn pattern stack file format')
                 #print('ERROR: unkonwn pattern stack file format')
                 return -1
-        if pattFileFormat == 'hdf5' or self.numFrames[self.seqNumberIndex]>1:
-            if self.imgSeqRaw.shape[1]!=768 or self.imgSeqRaw.shape[2]!=1024:
-                self.errHandler('PatternStackError','Pattern stack is not in the correct format.\nIt must be [nFrames*768*1024]')
-                self.imgSeqRaw = []
-        else:
-            if self.imgSeqRaw.shape[0]!=768 or self.imgSeqRaw.shape[1]!=1024:
-                self.errHandler('PatternStackError','The image does not have the correct size.\nIt must be width=1024 heigth=768.')
-                self.imgSeqRaw = []
+        # if pattFileFormat == 'hdf5' or self.numFrames[self.seqNumberIndex]>1:
+        #     if self.imgSeqRaw.shape[1]!=768 or self.imgSeqRaw.shape[2]!=1024:
+        #         self.errHandler('PatternStackError','Pattern stack is not in the correct format.\nIt must be [nFrames*768*1024]')
+        #         self.imgSeqRaw = []
+        # else:
+        #     if self.imgSeqRaw.shape[0]!=768 or self.imgSeqRaw.shape[1]!=1024:
+        #         self.errHandler('PatternStackError','The image does not have the correct size.\nIt must be width=1024 heigth=768.')
+        #         self.imgSeqRaw = []
         if len(self.imgSeqRaw) == 0:
             self.errHandler('Error', 'No patterns stack loaded!')
             return -1
@@ -432,6 +432,7 @@ class DMDVialux:
         """
         Check that constaints on timing setting are fulfilled.
         """
+        print(self.DMD.SeqInquire(ALP_MIN_PICTURE_TIME, self.seqNumber[self.seqNumberIndex]))
         if self.exposureTime+self.darkTime < self.DMD.SeqInquire(ALP_MIN_PICTURE_TIME, self.seqNumber[self.seqNumberIndex]):
             self.errHandler("ERROR", "TimeOn + DarkTime < minimum time possible with current settings.")
         if self.triggerOutDelay > self.darkTime-2:

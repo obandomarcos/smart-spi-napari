@@ -6,6 +6,7 @@ Created on Tue Jan 25 16:34:41 2022
 from qtpy.QtWidgets import QLabel, QFormLayout, QSpinBox, QDoubleSpinBox, QCheckBox, QComboBox
 from qtpy.QtCore import Qt
 from enum import Enum, EnumMeta
+import numpy as np
 
 class Settings():
     '''
@@ -81,7 +82,7 @@ class Settings():
     def create_spin_box(self, layout, dtype, vmin, vmax, unit, width):
         name = self.name
         val = self._val
-        if dtype == int:
+        if dtype == int or dtype == np.int64:
             sbox = QSpinBox()
             sbox.setMaximum(vmax)
             sbox.setMinimum(vmin)

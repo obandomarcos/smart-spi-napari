@@ -63,7 +63,9 @@ from qtpy.QtWidgets import (
     QFileDialog,
     QTabWidget,
     QLineEdit,
+    QListView,
     QTreeView,
+    QListWidget
 )
 from qtpy.QtCore import  (
     QDir,
@@ -78,25 +80,66 @@ from napari.viewer import Viewer
 from magicgui.widgets import FileEdit
 from magicgui.types import FileDialogMode
 
+from typing import Any, Dict, Optional, Tuple
+
+import matplotlib.ticker as mticker
+import napari
+import numpy as np
+import numpy.typing as npt
+from qtpy.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSpinBox, QWidget
+
+from .base import SingleAxesWidget
+from .util import Interval
+
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from qtpy.QtCore import QModelIndex
 
 from napari_tools_menu import register_dock_widget
+import nidaqmx
+from nidaqmx.system import System
 
+import napari_matplotlib as nmplot
+import scipy 
 
+from scipy.linalg import hadamard
 
 def min_max_normalize(image):
     return (image - image.min()) / (image.max() - image.min()) * 255
 
+from typing import Any, Dict, Optional, Tuple
+
+import matplotlib.ticker as mticker
+import napari
+import numpy as np
+import numpy.typing as npt
+from qtpy.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSpinBox, QWidget
+
+from .base import SingleAxesWidget
+from .util import Interval
+
+__all__ = ["SliceWidget"]
+
+
 class Order_modes(Enum):
-    N_4 = 4
-    N_8 = 8
-    N_16 = 16
-    N_32 = 32
-    N_64 = 64
-    N_128 = 128
+    N_4 = 2
+    N_8 = 3
+    N_16 = 4
+    N_32 = 5
+    N_64 = 6
+    N_128 = 7
+    N_256 = 8
+
+class Pattern_modes(Enum):
+    Hadamard = 0
+    ScrambledHadamard = 1
+    Random = 2
+
+__all__ = ["SliceWidget"]
+
+_dims_sel = ["x", "y"]
+_dims = ["x", "y", "z"]
 
 # this thread is used to update the progress bar
 class BarThread(QThread):
@@ -112,254 +155,108 @@ class BarThread(QThread):
         percent = (self.value - self.min) / (self.max - self.min) * 100
         self.progressChanged.emit(int(percent))
 
-class DirectoryFriendlyFilterProxyModel(QSortFilterProxyModel):
-    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
-        """Accepts directories and files that pass the base class's filter
-        
-        Note: This custom proxy ensures that we can search for filenames and keep the directories
-        in the tree view
+
+class SliceWidget(SingleAxesWidget):
+    """
+    Plot a 1D slice along a given dimension.
+    """
+
+    n_layers_input = Interval(1, 1)
+    input_layer_types = (napari.layers.Image,)
+
+    def __init__(
+        self,
+        napari_viewer: napari.viewer.Viewer,
+        parent: Optional[QWidget] = None,
+    ):
+        # Setup figure/axes
+        super().__init__(napari_viewer, parent=parent)
+
+        button_layout = QHBoxLayout()
+        self.layout().addLayout(button_layout)
+
+    @property
+    def _layer(self) -> napari.layers.Layer:
         """
-        # Get the index for the row
-        model = self.sourceModel()
-        index = model.index(source_row, 0, source_parent)
+        Layer being plotted.
+        """
+        return self.layers[0]
 
-        # Always accept directories
-        if model.isDir(index):
-            return True
 
-        # For files, use the base class's implementation
-        return super().filterAcceptsRow(source_row, source_parent)
+    def _get_xy(self) -> Tuple[npt.NDArray[Any], npt.NDArray[Any]]:
+        """
+        Get data for plotting.
+        """
+        y = self._layer.data.flatten()
 
-class AcquisitionWidget(QTabWidget):
+        return np.arange(np.prod(y.shape)), y
 
-    name = "Acquisition"
+    def draw(self) -> None:
+        """
+        Clear axes and draw a 1D plot.
+        """
+        x, y = self._get_xy()
 
+        self.axes.plot(x, y)
+        self.axes.set_title(self._layer.name)
+        # Make sure all ticks lie on integer values
+
+class MainWidget(QTabWidget):
+    """
+    Creates main widget for smart-2pm plugin
+    """
+    name = "Main Widget"
     def __init__(self, viewer: napari.Viewer):
+
         self.viewer = viewer
         super().__init__()
-        
-        
-        self.layout = QVBoxLayout()
-         
-        self.setup_ui()
-        self.setLayout(self.layout)
-        self.init_browse_dir() 
-    def init_browse_dir(self):
-        # --------------------------------------------
-        # Directory selection
-        current_directory: Path = Path(os.getcwd())
-        self.select_patterns_widget = QWidget()
-        self.addTab(self.select_patterns_widget, "Select Patterns")
-        self.folder_chooser = FileEdit(
-            mode=FileDialogMode.EXISTING_DIRECTORY,
-            value=current_directory,
-        )
-        self.select_patterns_widget.setLayout(QVBoxLayout())
-        self.select_patterns_widget.layout().addWidget(self.folder_chooser.native)
-        
-        def directory_changed(*_) -> None:
-            current_directory = Path(self.folder_chooser.value)
-            self.tree_view.setRootIndex(
-                self.proxy_model.mapFromSource(
-                    self.file_system_model.index(current_directory.as_posix())
-                )
-            )
 
-        self.folder_chooser.line_edit.changed.connect(directory_changed)
-
-        # # --------------------------------------------
-        # File system abstraction with proxy for search filtering
-        self.file_system_model = QFileSystemModel()
-        self.file_system_model.setRootPath(QDir.rootPath())
-        self.proxy_model = DirectoryFriendlyFilterProxyModel()
-        self.proxy_model.setSourceModel(self.file_system_model)
-
-        # Create search box and connect to proxy model
-        self.select_patterns_widget.layout().addWidget(QLabel("File filter"))
-        self.search_field = QLineEdit()
-        # Note: We should agree on the best regex interaction to provide here
-        def update_filter(text: str) -> None:
-            self.proxy_model.setFilterRegExp(QRegExp(text, Qt.CaseInsensitive))
-        self.search_field.textChanged.connect(update_filter)
-        search_widget = QWidget()
-        search_widget.setLayout(QHBoxLayout())
-        search_widget.layout().addWidget(QLabel("Search:"))
-        search_widget.layout().addWidget(self.search_field)
-        self.select_patterns_widget.layout().addWidget(search_widget)
-
-        # Tree view and image selection
-        self.tree_view = QTreeView()
-        self.tree_view.setModel(self.proxy_model)
-        self.tree_view.setRootIndex(
-            self.proxy_model.mapFromSource(
-                self.file_system_model.index(current_directory.as_posix())
-            )
-        )
-
-        # Enable selecting multiple files for stack viewing (with shift/ctrl)
-        self.tree_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
-
-        # Connect the double click signal to a slot that opens the file
-        self.tree_view.doubleClicked.connect(self.__tree_double_click)
-
-        # Enable context menu for multi selection
-        self.tree_view.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.tree_view.customContextMenuRequested.connect(self.__show_context_menu)
-
-        # Hide the columns for size, type, and last modified
-        self.tree_view.setHeaderHidden(True)
-        self.tree_view.hideColumn(1)
-        self.tree_view.hideColumn(2)
-        self.tree_view.hideColumn(3)
-        
-        self.select_patterns_widget.layout().addWidget(self.tree_view)
-    
-    def __tree_double_click(self, index: QModelIndex) -> None:
-        """Action on double click in the tree model
-        
-        Opens the selected file or in the folder
-        
-        Args:
-            index: Index of the selected item in the tree view
-        """
-        # Note: Need to remap indices from proxy to source for file system operations
-        source_index: QModelIndex = self.proxy_model.mapToSource(index)
-        file_path: str = self.file_system_model.filePath(source_index)
-        if self.file_system_model.isDir(source_index):
-            self.tree_view.setRootIndex(index)
-            self.folder_chooser.value = file_path
-            
-        else:
-            print(f"Opening file: {file_path}")
-
-    def __show_context_menu(self, position: QPoint) -> None:
-        """Show a context menu when right-clicking in the tree view"""
-        menu = QMenu()
-        open_multiple_action = menu.addAction("Open multiple files")
-        open_multiple_action.triggered.connect(
-            lambda: self.__open_multi_selection(is_stack=False)
-        )
-        open_as_stack_action = menu.addAction("Open as stack")
-        open_as_stack_action.triggered.connect(
-            lambda: self.__open_multi_selection(is_stack=True)
-        )
-        # Show the menu at the cursor position
-        menu.exec_(self.tree_view.viewport().mapToGlobal(position))
-
-    def __open_multi_selection(self, is_stack: bool) -> None:
-        """Open multiple files in the viewer
-        
-        The files are selected in the tree view
-        
-        Args:
-            is_stack: If True, the files are opened as a stack
-        """
-        # The selection model returns the index for every column
-        indices: list[QModelIndex] = self.tree_view.selectionModel().selectedIndexes()
-
-        # We simply ignore folders in the multi-selection
-        fs_paths: list[str] = [
-            self.file_system_model.filePath(self.proxy_model.mapToSource(index)) for index in indices
-            if not self.file_system_model.isDir(self.proxy_model.mapToSource(index)) and index.column() == 0
-        ]
-
-        # Nothing to do when there is no file selected
-        if len(fs_paths) == 0:
-            return
-
-    def setup_ui(self):
-
-                
         def add_section(_layout, _title):
             splitter = QSplitter(Qt.Vertical)
             _layout.addWidget(splitter)
-            # _layout.addWidget(QLabel(_title))
+            _layout.addWidget(QLabel(_title))
 
-        self.acquisition_widget = QWidget()
-        self.addTab(self.acquisition_widget, "Acquisition")
-        settings_layout = QVBoxLayout()
-        add_section(settings_layout, "Settings")
-        self.acquisition_widget.setLayout(settings_layout)
-        self.createSettings(settings_layout)
+        self.acquisition_params_widget = QWidget()
+        self.addTab(self.acquisition_params_widget, "Acq. parameters")
+        self.start_acquisition_processor()
 
-    def createSettings(self, slayout):
+        self.params_layout = QVBoxLayout()
+        self.daq_widget = DAQWidget(self.h, self.viewer)
+        self.params_layout.addWidget(QLabel("DAQ"))
+        self.params_layout.addWidget(self.daq_widget)
         
-        self.start_acquisition_processor()
+        add_section(self.params_layout, "DMD")
+        self.dmd_widget = DMDWidget(self.h, self.viewer)
+        self.params_layout.addWidget(self.dmd_widget)
+        self.acquisition_params_widget.setLayout(self.params_layout)
+        
+        self.measurement_widget = QWidget()
+        self.measurement_widget_layout = QVBoxLayout()
+        self.addTab(self.measurement_widget, "Measure")
 
-        self.load_patterns = Settings(
-            "Load Patterns", dtype=bool, initial=False, layout=slayout, write_function=self.set_acquisition_processor
+        self.set_measurement_button = QPushButton("Measure with parameters")
+        self.measurement_widget_layout.addWidget(self.set_measurement_button)
+        self.set_measurement_button.clicked.connect(self.measure)
+        
+        current_directory: Path = Path(os.getcwd())
+        self.folder_chooser = FileEdit(
+            mode="rm",
+            value=current_directory,
         )
+        
+        self.measurement_widget_layout.addWidget(self.folder_chooser.native)
+        self.save_measurement_button = QPushButton("Save measurement")
+        self.measurement_widget_layout.addWidget(self.save_measurement_button)
+        self.save_measurement_button.clicked.connect(self.save_measurement)
 
-        self.pattern_size = Combo_box(
-            "Pattern Size", choices=Order_modes, layout=slayout, write_function=self.set_acquisition_processor
-        )
-        self.sample_rate = Settings(
-            "Sample Rate", dtype=int, initial=2000, layout=slayout, write_function=self.set_acquisition_processor
-        )
-        self.samples = Settings(
-            "# of samples", dtype=int, initial=10000, layout=slayout, write_function=self.set_acquisition_processor
-        )
-        self.number_of_patterns = Settings(
-            "# of patterns", dtype=int, initial=255, layout=slayout, write_function=self.set_acquisition_processor
-        )
-        self.drop_samples = Settings(
-            "Drop samples chopper", dtype=int, initial=1, layout=slayout, write_function=self.set_acquisition_processor
-        ) 
+        self.reconstruct_image_button = QPushButton("Reconstruct image")
+        self.measurement_widget_layout.addWidget(self.reconstruct_image_button)
+        self.reconstruct_image_button.clicked.connect(self.reconstruct)
 
-        calculate_btn = QPushButton("Set pattern & parameters")
-        calculate_btn.clicked.connect(self.activate_acquisition_parameters)
-        slayout.addWidget(calculate_btn)
+        self.slicer = SliceWidget(self.viewer, self.measurement_widget)
+        self.measurement_widget_layout.addWidget(self.slicer)
+        self.measurement_widget.setLayout(self.measurement_widget_layout)
 
-        calculate_btn = QPushButton("Acquire")
-        calculate_btn.clicked.connect(self.acquire)
-        slayout.addWidget(calculate_btn)
-
-    def set_acquisition_processor(self, *args):
-        """
-        Set acquisition arguments
-        """
-
-        if hasattr(self, "h"):
-
-            self.h.pattern_size = self.pattern_size.val
-            self.h.sample_rate = self.sample_rate.val
-            self.h.samples = self.samples.val
-            self.h.number_of_patterns = self.number_of_patterns.val
-            self.h.drop_samples = self.drop_samples.val
-            self.h.load_patterns = self.load_patterns.val
-            if self.h.load_patterns == True:
-                self.h.patterns_folder = self.folder_chooser.value
-                
-    def activate_acquisition_parameters(self):
-
-        if hasattr(self, "h"):
-          self.h.set_acquisition_process()
-
-    def start_acquisition_processor(self):
-        self.isCalibrated = False
-
-        if hasattr(self, "h"):
-            self.stop_acquisition_processor()
-            self.start_acquisition_processor()
-        else:
-            print("Reset")
-            self.h = AcquisitionProcessor()
-
-    def stop_acquisition_processor(self):
-        if hasattr(self, "h"):
-            delattr(self, "h")
-
-    def reset_processor(self, *args):
-
-        self.isCalibrated = False
-        self.stop_acquisition_processor()
-        self.start_acquisition_processor()
-
-    def add_magic_function(self, widget, _layout):
-
-        self.viewer.layers.events.inserted.connect(widget.reset_choices)
-        self.viewer.layers.events.removed.connect(widget.reset_choices)
-        _layout.addWidget(widget.native)
 
     def show_image(self, image_values, fullname, **kwargs):
 
@@ -376,32 +273,306 @@ class AcquisitionWidget(QTabWidget):
         else:
             layer = self.viewer.add_image(image_values, name=fullname, scale=scale, interpolation2d="linear", cache=False)
             return layer
-        
-    #% Functions
-    def acquire(self):
-        
+
+    @property
+    def _layer(self) -> napari.layers.Layer:
+        """
+        Layer being plotted.
+        """
+        return self.viewer.layers[0]
+    
+    def save_measurement(self):
+
+        scipy.io.savemat(os.path.join(str(self.folder_chooser.value[0]), self._layer.name), {"a": self._layer.data.flatten(), "label":self._layer.name})
+
+    def reconstruct(self):
+
         def update_acquisition_image(stack):
 
             imname = "stack"
-            self.show_image(stack, fullname=imname)
+            self.show_image(stack, fullname=imname) 
             print("Stack reconstruction completed")
+            self.slicer.draw()
             gc.collect()
             torch.cuda.empty_cache()
 
         @thread_worker(
             connect={"returned": update_acquisition_image},
         )
+        def _rec():
+            
+            return self.h.reconstruct(self._layer.data.flatten())
+
+        _rec()
+
+    def measure(self):
+        
+        def update_acquisition_image(stack):
+
+            imname = "stack"
+            self.show_image(stack, fullname=imname)
+            print("Stack reconstruction completed")
+            self.slicer.draw()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        
+        @thread_worker(
+            connect={"returned": update_acquisition_image},
+        )
         def _acquisition():
             
-            acquired_raw = self.h.acquire()
-            print(acquired_raw)
-            chopped_meas = self.h.chopper(acquired_raw[0], acquired_raw[1], self.drop_samples.val)
-            
-            return chopped_meas
-        
+            data = self.h.acquire()
+            chopped_data = self.h.chopper(data[1,:], data[0,:], 2)
+
+            return chopped_data
+         
         _acquisition()
 
+    def start_acquisition_processor(self):
+        self.isCalibrated = False
 
-@magic_factory
-def choose_layer(image: Image):
-    pass  # TODO: substitute with a qtwidget without magic functions
+        if hasattr(self, "h"):
+            self.stop_acquisition_processor()
+            self.start_acquisition_processor()
+        else:
+            print("Reset")
+            self.h = AcquisitionProcessor()
+
+    def stop_acquisition_processor(self):
+        if hasattr(self, "h"):
+            delattr(self, "h")
+    
+
+        
+class DMDWidget(QTabWidget):
+    name = "DMD"
+    def __init__(self, acquisition, viewer: napari.Viewer):
+        self.viewer = viewer
+        super().__init__()
+
+        self.h = acquisition
+        self.params_widget = QWidget()
+        
+        self.addTab(self.params_widget, "Params")
+        self.params_widget_layout = QVBoxLayout()
+
+        self.initialize_dmd_button = QPushButton("Initialize DMD")
+        self.params_widget_layout.addWidget(self.initialize_dmd_button)
+        self.initialize_dmd_button.clicked.connect(self.initialize_dmd)
+    
+
+        self.shape_in_dmd = Settings(
+            "DMD Square pattern shape [pixels]", dtype=int, initial=350, layout=self.params_widget_layout, write_function=self.set_dmd_pattern_settings
+        )
+        self.rotate_stack = Settings(
+            "Rotate stack [deg]", dtype=float, initial=0, layout=self.params_widget_layout, write_function=self.set_dmd_pattern_settings
+        )
+        self.xcenter = Settings(
+            "X center [pixels]", dtype=int, initial=512, layout=self.params_widget_layout, write_function=self.set_dmd_pattern_settings
+        )
+        self.ycenter = Settings(
+            "Y center [pixels]", dtype=int, initial=384, layout=self.params_widget_layout, write_function=self.set_dmd_pattern_settings
+        )
+        self.timing = Settings(
+            "Projection time [ms]", dtype=float, initial=1, layout=self.params_widget_layout, write_function=self.set_dmd_pattern_settings
+        )
+        # Add invert pattern in sequence
+        self.invert_patterns_button = Settings(
+            "Invert patterns", dtype=bool, initial=False, layout=self.params_widget_layout, write_function=self.invert_patterns
+        )
+
+        self.set_parameters_button = QPushButton("Set parameters")
+        self.params_widget_layout.addWidget(self.set_parameters_button)
+        self.set_parameters_button.clicked.connect(self.set_parameters)
+        self.params_widget.setLayout(self.params_widget_layout)
+
+        self.close_dmd_button = QPushButton("Close DMD")
+        self.params_widget_layout.addWidget(self.close_dmd_button)
+        self.close_dmd_button.clicked.connect(self.close_dmd)
+
+        self.patterns_widget = QWidget()
+        self.addTab(self.patterns_widget, "Patterns")
+        
+        self.patterns_widget_layout = QVBoxLayout()
+        self.pattern_order = Combo_box(
+            "Pattern Order", choices=Order_modes, layout=self.patterns_widget_layout, write_function=self.load_sequence_from_build
+        )
+        self.pattern_type = Combo_box(
+            "Pattern type", choices=Pattern_modes, layout=self.patterns_widget_layout, write_function=self.load_sequence_from_build
+        )
+        
+        self.select_patterns_button = QPushButton("Build and load patterns")
+        self.patterns_widget_layout.addWidget(self.select_patterns_button)
+        self.select_patterns_button.clicked.connect(self.set_patterns_build)
+        
+        self.init_pattern_selection_widget(self.patterns_widget_layout)
+        self.patterns_widget.setLayout(self.patterns_widget_layout)
+    
+    def invert_patterns(self):
+
+        self.h.invert = self.invert_patterns_button.val
+        self.h.set_sequence()
+
+    def initialize_dmd(self):
+
+        self.h.init_dmd()
+
+    def close_dmd(self):
+
+        self.h.close_dmd()
+
+    def set_patterns_build(self):
+
+        if self.pattern_type.val == Pattern_modes.Hadamard.value:
+            self.patterns_type_str = "Hadamard - order "+str(self.pattern_order.val+2)
+            self.sequence_type = "hadamard"
+            self.h.pattern_size =  2**(self.pattern_order.val+2)
+        elif self.pattern_type.val == Pattern_modes.ScrambledHadamard.value:
+            self.patterns_type_str = "Scrambled Hadamard - order "+str(self.pattern_order.val+2)
+            self.sequence_type = "scrambled"
+            self.h.pattern_size = 2**(self.pattern_order.val+2)+2
+        elif self.pattern_type.val == Pattern_modes.Random.value:
+            self.patterns_type_str = "Random - order"+str(self.pattern_order.val+2)
+            self.h.pattern_size =  2**(self.pattern_order.val+2)
+            self.sequence_type = "random"
+        else:
+            self.patterns_type_str = "Unknown"
+        
+        self.list_widget.addItem(self.patterns_type_str)
+        self.list_widget.show()
+        
+        self.h.sequence_type = self.sequence_type
+        self.h.build_sequence()
+        self.h.load_current_sequence()
+    
+    def set_parameters(self):
+        
+        self.h.sequence_time = self.timing.val
+        self.h.dmd1.setTiming(self.h.sequence_time)
+        self.h.rotation_pattern = self.rotate_stack.val
+        self.h.pattern_size_dmd = self.shape_in_dmd.val
+        self.h.pattern_order = self.pattern_order.val
+        self.h.number_of_patterns = 2**(self.pattern_order.val+2)*2**(self.pattern_order.val+2)
+        
+
+    def init_pattern_selection_widget(self, widget_layout):
+        # --------------------------------------------
+        # Directory selection
+        current_directory: Path = Path(os.getcwd())
+
+        self.folder_chooser = FileEdit(
+            mode=FileDialogMode.EXISTING_DIRECTORY,
+            value=current_directory,
+        )
+        
+        widget_layout.addWidget(self.folder_chooser.native)
+
+
+        self.select_patterns_button = QPushButton("Load sequence from folder...")
+        widget_layout.addWidget(self.select_patterns_button)
+        
+        # Tree view and image selection
+        self.list_widget = QListWidget()
+        widget_layout.addWidget(self.list_widget)
+
+        self.clear_patterns_button = QPushButton("Clear sequences")
+        widget_layout.addWidget(self.clear_patterns_button)
+        self.list_widget.show()
+
+        self.select_patterns_button.clicked.connect(self.load_sequence_from_folder)
+        self.clear_patterns_button.clicked.connect(self.clear_sequences)
+    
+    def load_sequence_from_build(self):
+        
+        ## Assertion
+        patterns_type = self.pattern_type.val
+
+        if patterns_type == Pattern_modes.Hadamard.value:
+            self.patterns_type_str = "Hadamard - order "+str(self.pattern_order.val+2)
+            self.sequence_type = "hadamard"
+        elif patterns_type == Pattern_modes.ScrambledHadamard.value:
+            self.patterns_type_str = "Scrambled Hadamard - order "+str(self.pattern_order.val+2)
+            self.sequence_type = "scrambled"
+        elif patterns_type == Pattern_modes.Random.value:
+            self.patterns_type_str = "Random - order"+str(self.pattern_order.val+2)
+            self.sequence_type = "random"
+        else:
+            self.patterns_type_str = "Unknown"
+        
+
+    def load_sequence_from_folder(self):
+        
+        ## Assertion
+        patterns_folder = str(self.folder_chooser.value)
+        
+        self.h.pattern_folder =  patterns_folder
+        self.h.build_sequence(load_from_folder = True)
+        self.h.load_current_sequence()
+        self.h.set_sequence()
+
+        ## Load to list
+        self.list_widget.addItem(patterns_folder)
+        self.list_widget.show()
+    
+    def clear_sequences(self):
+
+        self.h.release_sequence()
+        self.list_widget.clear()
+
+
+class DAQWidget(QWidget):
+    name = "DAQ"
+    def __init__(self, acquisition, viewer: napari.Viewer):
+        self.viewer = viewer
+        super().__init__()
+
+        self.h = acquisition
+        
+        self.params_widget_layout = QVBoxLayout()
+        self.sample_rate = Settings(
+            "Sample rate [Hz]", dtype=np.int64, initial=1000, vmax = 2**17-1, layout=self.params_widget_layout, write_function=self.set_daq_parameters
+        )
+        self.samples = Settings(
+            "# of samples", dtype=int, initial=1000, layout=self.params_widget_layout, write_function=self.set_daq_parameters
+        )
+        
+        self.trigger_channel = Combo_box(
+            "Trigger channel", choices=self.enumerate_devices(), layout=self.params_widget_layout, write_function=self.set_daq_parameters
+        )
+        self.signal_channel = Combo_box(
+            "Signal channel", choices=self.enumerate_devices(), layout=self.params_widget_layout, write_function=self.set_daq_parameters
+        )
+
+        self.select_parameters_daq_button = QPushButton("Set DAQ parameters")
+        self.params_widget_layout.addWidget(self.select_parameters_daq_button)
+        self.select_parameters_daq_button.clicked.connect(self.set_daq_parameters)
+
+        self.setLayout(self.params_widget_layout)
+
+    def set_daq_parameters(self):
+        """
+        Set DAQ parameters
+        """
+
+        self.h.sample_rate = self.sample_rate.val
+        self.h.samples = self.samples.val
+        self.h.trigger_channel = self.channels[self.trigger_channel.val]
+        self.h.signal_channel = self.channels[self.signal_channel.val]
+
+    def enumerate_devices(self):
+        """
+        Enumerates channels from available NI-DAQ devices
+        """
+        try:
+            local_system = nidaqmx.system.System.local()
+            devices = []
+            self.channels = []
+            for device in local_system.devices:
+                devices.append(device.name)
+                for channel in device.ai_physical_chans:
+                    self.channels.append(channel.name)
+            return self.channels
+        
+        except:
+            return []
