@@ -1,0 +1,62 @@
+name: smart-spi-napari
+display_name: SMART-SPI
+# use 'hidden' to remove plugin from napari hub search results
+visibility: public
+# see https://napari.org/stable/plugins/manifest.html for valid categories
+categories: ["Annotation", "Segmentation", "Acquisition"]
+contributions:
+  commands:
+    - id: smart-spi-napari.get_reader
+      python_name: smart_spi_napari._reader:napari_get_reader
+      title: Open data with SMART-SPI
+    - id: smart-spi-napari.write_multiple
+      python_name: smart_spi_napari._writer:write_multiple
+      title: Save multi-layer data with SMART-SPI
+    - id: smart-spi-napari.write_single_image
+      python_name: smart_spi_napari._writer:write_single_image
+      title: Save image data with SMART-SPI
+    - id: smart-spi-napari.make_sample_data
+      python_name: smart_spi_napari._sample_data:make_sample_data
+      title: Load sample data from SMART-SPI
+    - id: smart-spi-napari.make_container_widget
+      python_name: smart_spi_napari:ImageThreshold
+      title: Make threshold Container widget
+    - id: smart-spi-napari.make_magic_widget
+      python_name: smart_spi_napari:threshold_magic_widget
+      title: Make threshold magic widget
+    - id: smart-spi-napari.make_function_widget
+      python_name: smart_spi_napari:threshold_autogenerate_widget
+      title: Make threshold function widget
+    - id: smart-spi-napari.make_qwidget
+      python_name: smart_spi_napari:ExampleQWidget
+      title: Make example QWidget
+    - id: smart-spi-napari.make_main_widget
+      python_name: smart_spi_napari.widget.main:MainWidget
+      title: Open the SMART-SPI acquisition widget
+  readers:
+    - command: smart-spi-napari.get_reader
+      accepts_directories: false
+      filename_patterns: ['*.npy']
+  writers:
+    - command: smart-spi-napari.write_multiple
+      layer_types: ['image*','labels*']
+      filename_extensions: []
+    - command: smart-spi-napari.write_single_image
+      layer_types: ['image']
+      filename_extensions: ['.npy']
+  sample_data:
+    - command: smart-spi-napari.make_sample_data
+      display_name: SMART-SPI
+      key: unique_id.1
+  widgets:
+    - command: smart-spi-napari.make_main_widget
+      display_name: SMART-SPI Acquisition
+    - command: smart-spi-napari.make_container_widget
+      display_name: Container Threshold
+    - command: smart-spi-napari.make_magic_widget
+      display_name: Magic Threshold
+    - command: smart-spi-napari.make_function_widget
+      autogenerate: true
+      display_name: Autogenerate Threshold
+    - command: smart-spi-napari.make_qwidget
+      display_name: Example QWidget
