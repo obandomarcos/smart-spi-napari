@@ -13,10 +13,14 @@ it without a microscope.**
 
 ![The SMART-SPI widget docked in napari, showing a reconstruction](docs/images/overview.png)
 
-<!-- napari hub note: the hub shows the first image in this file on the plugin's
-preview card, but it does not resolve relative paths. Before publishing, swap the
-src above for an absolute URL:
-https://raw.githubusercontent.com/<user>/<repo>/main/docs/images/overview.png -->
+<!-- Images use relative paths and markdown syntax on purpose. Raw <img> tags with
+relative src are not rewritten to the authenticated asset URL in a private repo,
+so they render as broken there; ![](...) works. If this repo is ever made public
+and listed on the napari hub, the hub does not resolve relative paths at all --
+switch them to absolute raw.githubusercontent.com URLs at that point (they only
+work once the repo is public). -->
+
+<!-- The figures are generated: python docs/make_figures.py -->
 
 ## What it does
 
@@ -115,7 +119,7 @@ four tabs follow the experiment in order — work left to right.
 
 ### 1. Acquisition — connect the devices
 
-<img src="docs/images/panel-acquisition.png" width="380" alt="The Acquisition tab: device, detector and timing settings">
+![The Acquisition tab: device, detector and timing settings](docs/images/panel-acquisition.png)
 
 Press **Initialize DMD** first; building a pattern sequence needs a connected
 device. The banner at the top always says which backends are driving the
@@ -125,7 +129,7 @@ nothing else has to be set here.
 
 ### 2. Patterns — choose what gets projected
 
-<img src="docs/images/panel-patterns.png" width="380" alt="The Patterns tab: pattern set, placement on the DMD, loaded sequences">
+![The Patterns tab: pattern set, placement on the DMD, loaded sequences](docs/images/panel-patterns.png)
 
 Pick an order and a pattern type — the line underneath tells you how many
 patterns that implies, which is what the acquisition time scales with. Order 4
@@ -136,7 +140,7 @@ a directory of pattern images instead.
 
 ### 3. Measure — run the acquisition
 
-<img src="docs/images/panel-measure.png" width="380" alt="The Measure tab: acquire, save and the trace of the selected layer">
+![The Measure tab: acquire, save and the trace of the selected layer](docs/images/panel-measure.png)
 
 **Measure with parameters** projects the sequence, samples the detector and
 chops the trace into one value per pattern, adding it as the `stack` layer.
@@ -145,7 +149,7 @@ simulated target* adds the ground truth for comparison — simulation only.
 
 ### 4. Reconstruct — recover the image
 
-<img src="docs/images/panel-reconstruct.png" width="380" alt="The Reconstruct tab: method, parameters and run">
+![The Reconstruct tab: method, parameters and run](docs/images/panel-reconstruct.png)
 
 Choose a method and press **Reconstruct image**. Only the parameters that
 method uses stay enabled, and each method writes to its own layer, so you can
