@@ -18,11 +18,15 @@ normalising the operator: with ``L`` the largest eigenvalue of ``M.T @ M``,
 
     A = M / sqrt(L)        y_t = y * sqrt(L)
 
-so ``A.T @ A`` has unit spectral norm and ``A.T @ y_t == M.T @ y``, the
-backprojection. For an orthogonal design (Hadamard, where ``M.T @ M == L I``)
-the least-squares solution of the normalised problem *is* the backprojection,
-so every method is a refinement of the same estimate and the regularisation
-parameters are relative to the image scale rather than to the detector volts.
+so ``A.T @ A`` has unit spectral norm. The reference estimate is the
+pseudo-inverse of the normalised problem, ``pinv(A) @ y_t == L * pinv(M) @ y``
+(see :func:`backprojection`). For an orthogonal design (Hadamard, where
+``M.T @ M == L I``) it equals the plain backprojection ``M.T @ y``; for any
+other pattern set (random, undersampled, ...) the transpose is not the
+inverse, and the pseudo-inverse is what removes the pattern correlations.
+Every method is a regularised refinement of that same estimate -- ridge with
+``alpha -> 0`` *is* it -- and the regularisation parameters are relative to
+the image scale rather than to the detector volts.
 
 Deep Learning Methods
 ---------------------
@@ -30,9 +34,14 @@ DPIR, DPS, and DDS require pretrained neural network weights:
 - DPIR: DRUNet denoiser weights (from DPIR paper)
 - DPS/DDS: Diffusion model weights trained on target domain
 
-Set the following environment variables to specify model paths:
+The weights bundled in ``smart_spi_napari/weights`` are used by default;
+environment variables override them:
 - SMARTSPI_DRUNET_PATH: Path to DRUNet weights (.pth)
 - SMARTSPI_DIFFUSION_PATH: Path to diffusion model weights (.pth)
+
+DPS/DDS take a ``prior`` ('auto', 'mnist' at 32x32, 'pcam' at 128x128). The
+diffusion runs at the prior's own resolution; its Tweedie estimate x0 is
+resampled to the reconstruction grid wherever the measurement enters.
 '''
 
 import os
@@ -51,7 +60,91 @@ __all__ = [
 
 # Lazy-loaded model caches
 _drunet_model = None
-_diffusion_model = None
+_diffusion_models = {}  # checkpoint path -> DiffusionModel
+
+_WEIGHTS_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'weights'
+)
+
+#: Bundled diffusion priors: name -> (checkpoint file, training resolution).
+DIFFUSION_PRIORS = {
+    'mnist': ('mnist_diffusion_size32_steps200.pt', 32),
+    'pcam': ('pcam_diffusion_128.pt', 128),
+}
+
+
+def _diffusion_path(prior, shape, method):
+    """SMARTSPI_DIFFUSION_PATH if set, else the bundled checkpoint for ``prior``."""
+    path = os.environ.get('SMARTSPI_DIFFUSION_PATH')
+    if not path:
+        key = str(prior).strip().lower()
+        if key == 'auto':
+            # Closest training resolution; ties go to the larger model, so the
+            # Tweedie estimate is downsampled rather than upsampled.
+            size = max(shape)
+            key = min(
+                DIFFUSION_PRIORS,
+                key=lambda k: (abs(np.log(DIFFUSION_PRIORS[k][1] / size)),
+                               -DIFFUSION_PRIORS[k][1]),
+            )
+        if key not in DIFFUSION_PRIORS:
+            raise ValueError(
+                f"Unknown diffusion prior '{prior}'. "
+                f"Available: auto, {', '.join(DIFFUSION_PRIORS)}"
+            )
+        path = os.path.join(_WEIGHTS_DIR, DIFFUSION_PRIORS[key][0])
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"{method} requires diffusion model weights; not found at {path}. "
+            "Set SMARTSPI_DIFFUSION_PATH to your diffusion model checkpoint."
+        )
+    return path
+
+
+def _load_diffusion(prior, shape, method, device):
+    """Cached diffusion model for ``prior``; architecture read off the checkpoint."""
+    import torch
+
+    from .diffusion_mnist import MNISTDiffusion, is_mnist_state_dict
+    from .diffusion_pcam import DiffusionModel
+
+    path = _diffusion_path(prior, shape, method)
+    model = _diffusion_models.get(path)
+    if model is None:
+        # mmap: peek at the layer names without reading a large file twice
+        try:
+            checkpoint = torch.load(path, map_location='cpu', mmap=True,
+                                    weights_only=False)
+        except RuntimeError:  # legacy (non-zip) format cannot be mmapped
+            checkpoint = torch.load(path, map_location='cpu', weights_only=False)
+        state = checkpoint.get('model_state_dict') or \
+            checkpoint.get('ema_state_dict', {}).get('shadow', {})
+        if is_mnist_state_dict(state):
+            model = MNISTDiffusion.from_checkpoint(checkpoint, device=device)
+        else:
+            del checkpoint
+            model = DiffusionModel.from_checkpoint(path, device=device)
+        model.eval()
+        _diffusion_models[path] = model
+        print(f"Loaded diffusion model ({model.image_size}x{model.image_size}) "
+              f"from {path}")
+    return model
+
+
+def _resample(x, size):
+    """Resize a (n, 1, h, w) batch to ``size``; identity if already there.
+
+    Bilinear with antialiasing, so downsampling averages instead of aliasing.
+    Differentiable, so DPS gradients flow back through it.
+    """
+    import torch.nn.functional as F
+
+    size = tuple(int(v) for v in size)
+    if tuple(x.shape[-2:]) == size:
+        return x
+    return F.interpolate(
+        x, size=size, mode='bilinear', align_corners=False, antialias=True
+    )
 
 
 def available_methods():
@@ -95,15 +188,41 @@ def _spectral_norm(matrix, iterations=30, seed=0):
     return float(value)
 
 
+def _pinv_solve(matrix, measurement, tol=1e-12, maxiter=None):
+    """
+    Minimum-norm least-squares solution of the normalised problem, flattened.
+
+    ``pinv(A) @ y_t`` via LSQR: matrix-free, so nothing of size n_pixels^2 is
+    built, and started from zero it converges to the minimum-norm solution
+    when the pattern set is undersampled. On an orthogonal design (Hadamard)
+    it converges in one iteration to ``M.T @ y``.
+    """
+    from scipy.sparse.linalg import LinearOperator, lsqr
+
+    forward, adjoint, scale = _as_operator(matrix)
+    m, n = np.shape(matrix)
+    operator = LinearOperator(
+        (m, n), matvec=forward, rmatvec=adjoint, dtype=float
+    )
+    target = np.asarray(measurement, dtype=float).reshape(-1) * scale
+    return lsqr(
+        operator, target, atol=tol, btol=tol,
+        iter_lim=maxiter or 4 * n,
+    )[0]
+
+
 def backprojection(matrix, measurement, shape, **_):
     """
-    Adjoint (matched filter) estimate, ``M.T @ y``.
+    Pseudo-inverse estimate, ``pinv(A) @ y_t == L * pinv(M) @ y``.
 
-    Exact for an orthogonal pattern set and noise-free data, which is why it is
-    the default. It applies no regularisation, so it passes measurement noise
-    straight through.
+    For an orthogonal pattern set (Hadamard) this is the adjoint ``M.T @ y``;
+    for anything else the transpose is not the inverse, and the pseudo-inverse
+    undoes the pattern correlations (minimum-norm solution when undersampled).
+    Exact for a full-rank design and noise-free data, which is why it is the
+    default. It applies no regularisation, so on ill-conditioned pattern sets
+    it amplifies noise -- use ridge, TV or DPIR there.
     """
-    return (np.asarray(matrix, dtype=float).T @ measurement).reshape(shape)
+    return _pinv_solve(matrix, measurement).reshape(shape)
 
 
 def ridge(matrix, measurement, shape, alpha=1e-2, tol=1e-8, maxiter=None, **_):
@@ -116,7 +235,9 @@ def ridge(matrix, measurement, shape, alpha=1e-2, tol=1e-8, maxiter=None, **_):
 
     ``alpha`` is relative to the image scale: on an orthogonal design the
     result is simply the backprojection shrunk by ``1 / (1 + alpha)``, so small
-    values (1e-3 .. 1e-1) trade a little contrast for noise suppression.
+    values (1e-3 .. 1e-1) trade a little contrast for noise suppression. On
+    any design, ``alpha -> 0`` gives the pseudo-inverse (:func:`backprojection`),
+    the minimum-norm solution when the pattern set is undersampled.
     """
     from scipy.sparse.linalg import LinearOperator
 
@@ -158,7 +279,7 @@ def tv(
     forward, adjoint, scale = _as_operator(matrix)
     target = np.asarray(measurement, dtype=float) * scale
 
-    x = adjoint(target)          # start from the backprojection
+    x = _pinv_solve(matrix, measurement)   # start from the pseudo-inverse
     z = x.copy()
     t = 1.0
 
@@ -176,22 +297,61 @@ def tv(
     return x.reshape(shape)
 
 
+def _unit_problem(matrix, measurement, device):
+    """
+    The measurement problem rewritten for an image ``u`` in [0, 1].
+
+    Learned priors (DRUNet, the diffusion models) expect a fixed intensity
+    range, but the detector gives arbitrary units. With the normalised
+    operator ``A = M / s`` (unit norm) and ``y_t = y * s``, the image is
+    mapped ``x = lo + span * u`` using the pseudo-inverse's range, so
+
+        A u = y_u,   y_u = (y_t - lo * A @ 1) / span.
+
+    Returns ``(A, y_u, lo, span, u0)`` as torch tensors, ``u0`` being the
+    pseudo-inverse in [0, 1]. Map results back with ``lo + span * u``.
+    """
+    import torch
+
+    _, _, scale = _as_operator(matrix)
+    A = torch.tensor(np.asarray(matrix, dtype=float) / scale,
+                     dtype=torch.float32, device=device)
+    y_t = torch.tensor(np.asarray(measurement, dtype=float).reshape(-1) * scale,
+                       dtype=torch.float32, device=device)
+    # Range from the pseudo-inverse, robust to a few hot pixels
+    x_pinv = torch.tensor(_pinv_solve(matrix, measurement),
+                          dtype=torch.float32, device=device)
+    lo, hi = torch.quantile(x_pinv, 0.005), torch.quantile(x_pinv, 0.995)
+    span = (hi - lo).clamp_min(1e-12)
+    y_u = (y_t - lo * A.sum(dim=1)) / span
+    u0 = (x_pinv - lo) / span
+    return A, y_u, lo, span, u0
+
+
 def dpir(
     matrix,
     measurement,
     shape,
-    num_iters=100,
-    lambda_reg=1.0,
-    sigma_schedule='linear',
-    cg_iters=50,
+    num_iters=24,
+    noise_level=0.02,
+    lambda_reg=0.23,
+    sigma_max=49 / 255,
+    cg_iters=30,
     **_,
 ):
     """
-    Deep Plug-and-Play Image Restoration.
+    Deep Plug-and-Play Image Restoration (Zhang et al., 2021), HQS splitting.
 
-    Alternates between:
-    1. Proximal data step via CG (memory efficient)
-    2. Denoising step: z_k = D_sigma(x_k) using DRUNet
+    Alternates
+      1. data step: (A.T A + mu_k I) x = A.T y + mu_k z   (CG)
+      2. prior step: z = DRUNet(x, sigma_k)
+    with sigma_k log-spaced from ``sigma_max`` down to ``noise_level`` and
+    mu_k = lambda_reg * noise_level**2 / sigma_k**2, as in the paper.
+
+    The operator is normalised like every other method here (``A.T A`` has
+    unit norm), and the image is mapped to [0, 1] for the denoiser using the
+    backprojection's range, then mapped back, so the output has the same
+    scale as backprojection/ridge/TV.
 
     Parameters
     ----------
@@ -203,12 +363,15 @@ def dpir(
         Output image shape.
     num_iters : int
         Number of HQS iterations.
+    noise_level : float
+        Measurement noise std, relative to the image range [0, 1]. Lower
+        trusts the data more; raise it on noisy acquisitions.
     lambda_reg : float
-        Regularization parameter.
-    sigma_schedule : str
-        'linear' or 'exponential' noise schedule.
+        Prior strength (paper default 0.23).
+    sigma_max : float
+        Denoiser strength at the first iteration.
     cg_iters : int
-        Conjugate gradient iterations per step.
+        Conjugate gradient iterations per data step.
     """
     global _drunet_model
 
@@ -223,11 +386,13 @@ def dpir(
 
     # Load DRUNet model if not already loaded
     if _drunet_model is None:
-        drunet_path = os.environ.get('SMARTSPI_DRUNET_PATH')
-        if drunet_path is None or not os.path.exists(drunet_path):
+        # Env var overrides; otherwise use the weights bundled with the package
+        bundled = os.path.join(_WEIGHTS_DIR, 'drunet_gray.pth')
+        drunet_path = os.environ.get('SMARTSPI_DRUNET_PATH') or bundled
+        if not os.path.exists(drunet_path):
             raise FileNotFoundError(
-                "DPIR requires DRUNet weights. Set SMARTSPI_DRUNET_PATH "
-                "environment variable to the path of drunet_gray.pth"
+                f"DPIR requires DRUNet weights; not found at {drunet_path}. "
+                "Set SMARTSPI_DRUNET_PATH to the path of drunet_gray.pth"
             )
 
         _drunet_model = UNetRes(
@@ -240,66 +405,52 @@ def dpir(
         _drunet_model.eval()
         print(f"Loaded DRUNet weights from {drunet_path}")
 
-    # Convert to torch tensors
-    H = torch.tensor(matrix, dtype=torch.float32, device=device)
-    y = torch.tensor(measurement, dtype=torch.float32, device=device)
-    n = shape[0] * shape[1]
+    import torch.nn.functional as F
 
-    # Initialize with backprojection
-    forward, adjoint, scale = _as_operator(matrix)
-    z = torch.tensor(
-        backprojection(matrix, measurement, shape).flatten(),
-        dtype=torch.float32, device=device
-    )
+    A, y_u, lo, span, u0 = _unit_problem(matrix, measurement, device)
+    h, w = shape
+    Aty = A.T @ y_u
 
-    # CG solver for (H^T H + lambda I) x = b
-    def cg_solve(b, x0, num_iter):
-        def matvec(x):
-            return H.T @ (H @ x) + lambda_reg * x
-
+    def cg_solve(b, x0, mu):
         x = x0.clone()
-        r = b - matvec(x)
+        r = b - (A.T @ (A @ x) + mu * x)
         p = r.clone()
         rsold = (r * r).sum()
-        for _ in range(num_iter):
-            Ap = matvec(p)
-            alpha = rsold / ((p * Ap).sum() + 1e-10)
+        for _ in range(cg_iters):
+            Ap = A.T @ (A @ p) + mu * p
+            alpha = rsold / ((p * Ap).sum() + 1e-12)
             x = x + alpha * p
             r = r - alpha * Ap
             rsnew = (r * r).sum()
-            if torch.sqrt(rsnew) < 1e-8:
+            if torch.sqrt(rsnew) < 1e-7:
                 break
             p = r + (rsnew / rsold) * p
             rsold = rsnew
         return x
 
-    # Noise schedule for denoiser
-    if sigma_schedule == 'linear':
-        sigmas = np.linspace(0.5, 0.01, num_iters)
-    else:  # exponential
-        sigmas = np.logspace(np.log10(0.5), np.log10(0.01), num_iters)
+    # DRUNet has 3 downsamplings: pad to a multiple of 8
+    ph, pw = (-h) % 8, (-w) % 8
 
-    Hty = H.T @ y
-
-    for i in range(num_iters):
-        sigma = sigmas[i]
-
-        # Data step: solve (H^T H + lambda I) x = H^T y + lambda z
-        rhs = Hty + lambda_reg * z
-        x = cg_solve(rhs, z, cg_iters)
-
-        # Denoising step
-        x_img = x.reshape(1, 1, shape[0], shape[1])
-        noise_map = torch.full_like(x_img, sigma)
-        x_input = torch.cat([x_img, noise_map], dim=1)
-
+    def denoise(u, sigma):
+        img = u.reshape(1, 1, h, w)
+        if ph or pw:
+            img = F.pad(img, (0, pw, 0, ph), mode='replicate')
+        inp = torch.cat([img, torch.full_like(img, sigma)], dim=1)
         with torch.no_grad():
-            z_img = _drunet_model(x_input)
+            out = _drunet_model(inp)
+        return out[..., :h, :w].flatten()
 
-        z = z_img.flatten()
-        z = z.clamp(0, 1)
+    noise_level = max(float(noise_level), 1e-3)
+    sigmas = np.logspace(np.log10(max(sigma_max, noise_level)),
+                         np.log10(noise_level), max(int(num_iters), 1))
 
-    return z.cpu().numpy().reshape(shape)
+    z = u0.clamp(0, 1)
+    for sigma in sigmas:
+        mu = lambda_reg * noise_level ** 2 / sigma ** 2
+        x = cg_solve(Aty + mu * z, z, mu)
+        z = denoise(x, float(sigma))
+
+    return (lo + span * z).cpu().numpy().reshape(shape)
 
 
 def dps(
@@ -309,14 +460,21 @@ def dps(
     guidance_scale=1.0,
     num_steps=100,
     n_samples=4,
-    grad_clip=1.0,
+    grad_clip=0.0,
+    prior='auto',
     **_,
 ):
     """
     Diffusion Posterior Sampling.
 
     Guides a pretrained diffusion prior with the measurement likelihood
-    gradient at each reverse-diffusion step.
+    gradient at each reverse-diffusion step (Chung et al., 2023):
+
+        x_{t-1} = DDIM(x_t) - guidance_scale * grad_{x_t} ||y_u - A x0_hat(x_t)||
+
+    on the unit-range problem of :func:`_unit_problem`, so the step does not
+    depend on the detector units or the number of patterns; the result is
+    mapped back to the pseudo-inverse scale.
 
     Parameters
     ----------
@@ -327,43 +485,31 @@ def dps(
     shape : tuple
         Output image shape.
     guidance_scale : float
-        Guidance strength (typical: 0.1 - 1.0).
+        Step on the residual-norm gradient, zeta in the DPS paper
+        (typical: 0.3 - 1.0).
     num_steps : int
         Number of diffusion steps.
     n_samples : int
         Number of posterior samples to average.
     grad_clip : float
-        Gradient clipping threshold.
+        Per-pixel gradient clipping; 0 (default) disables it.
+    prior : str
+        'auto', 'mnist' or 'pcam' (see :data:`DIFFUSION_PRIORS`). The
+        diffusion runs at the prior's resolution and the Tweedie estimate is
+        resampled to ``shape`` for the likelihood.
     """
-    global _diffusion_model
-
     try:
         import torch
     except ImportError:
         raise ImportError("DPS requires PyTorch. Install with: pip install torch")
 
-    from .diffusion import DiffusionModel
-
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    image_size = shape[0]
+    model = _load_diffusion(prior, shape, 'DPS', device)
+    image_size = model.image_size  # diffusion grid
+    target = tuple(shape)          # reconstruction grid
 
-    # Load diffusion model if not already loaded
-    if _diffusion_model is None or _diffusion_model.image_size != image_size:
-        diffusion_path = os.environ.get('SMARTSPI_DIFFUSION_PATH')
-        if diffusion_path is None or not os.path.exists(diffusion_path):
-            raise FileNotFoundError(
-                "DPS requires diffusion model weights. Set SMARTSPI_DIFFUSION_PATH "
-                "environment variable to the path of your diffusion model .pth file"
-            )
-        _diffusion_model = DiffusionModel.from_checkpoint(diffusion_path, device=device)
-        _diffusion_model.eval()
-        print(f"Loaded diffusion model from {diffusion_path}")
-
-    model = _diffusion_model
-
-    # Convert to torch tensors
-    H = torch.tensor(matrix, dtype=torch.float32, device=device)
-    y = torch.tensor(measurement, dtype=torch.float32, device=device)
+    # Unit-range problem: A has unit norm, image u in [0, 1]
+    A, y_u, lo, span, _ = _unit_problem(matrix, measurement, device)
 
     # Clamp num_steps to valid range
     num_steps = min(num_steps, model.num_timesteps)
@@ -394,21 +540,18 @@ def dps(
         sqrt_alpha_t = model.sqrt_alphas_cumprod[t]
         sqrt_one_minus_alpha_t = model.sqrt_one_minus_alphas_cumprod[t]
 
-        # Noise-level scaling from DPS paper
-        progress = i / max(n_total_steps - 1, 1)
-        current_guidance = guidance_scale * sqrt_one_minus_alpha_t.item()
+        current_guidance = guidance_scale
 
+        # Tweedie estimate on the diffusion grid
         x_0_pred = (x_t - sqrt_one_minus_alpha_t * eps) / sqrt_alpha_t
 
-        # Convert to [0, 1] for measurement
-        x_0_01 = (x_0_pred.squeeze(1) + 1) / 2
+        # Resample to the reconstruction grid and convert to [0, 1]
+        x_0_01 = (_resample(x_0_pred, target) + 1) / 2
 
-        # Compute measurement loss
-        total_loss = 0
-        for s in range(n_samples):
-            x_0_flat = x_0_01[s].flatten()
-            residual = y - H @ x_0_flat
-            total_loss = total_loss + 0.5 * (residual ** 2).sum()
+        # DPS loss: residual norm per sample (not squared), summed over the
+        # independent samples so each gets its own gradient
+        residual = y_u.unsqueeze(0) - x_0_01.reshape(n_samples, -1) @ A.T
+        total_loss = residual.norm(dim=1).sum()
 
         # Compute gradient w.r.t. x_t
         grad = torch.autograd.grad(total_loss, x_t)[0]
@@ -445,12 +588,12 @@ def dps(
             else:
                 x_t = x_0_pred_detached
 
-    # Convert to [0, 1] and return posterior mean
-    x_out = (x_t.squeeze(1) + 1) / 2
+    # Back to the reconstruction grid, [0, 1], posterior mean, detector scale
+    x_out = (_resample(x_t, target).squeeze(1) + 1) / 2
     x_out = x_out.clamp(0, 1)
-    x_out = x_out.mean(dim=0)
+    x_out = lo + span * x_out.mean(dim=0)
 
-    return x_out.cpu().numpy().reshape(shape)
+    return x_out.detach().cpu().numpy().reshape(shape)
 
 
 def dds(
@@ -460,6 +603,7 @@ def dds(
     num_steps=100,
     n_samples=4,
     cg_iters=20,
+    prior='auto',
     **_,
 ):
     """
@@ -483,37 +627,26 @@ def dds(
         Number of posterior samples to average.
     cg_iters : int
         CG iterations for projection.
+    prior : str
+        'auto', 'mnist' or 'pcam' (see :data:`DIFFUSION_PRIORS`). The
+        diffusion runs at the prior's resolution; the Tweedie estimate is
+        resampled to ``shape``, projected there, and only the correction is
+        resampled back, so detail the measurement cannot see is kept.
     """
-    global _diffusion_model
-
     try:
         import torch
     except ImportError:
         raise ImportError("DDS requires PyTorch. Install with: pip install torch")
 
-    from .diffusion import DiffusionModel
-
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    image_size = shape[0]
+    model = _load_diffusion(prior, shape, 'DDS', device)
+    image_size = model.image_size  # diffusion grid
+    target = tuple(shape)          # reconstruction grid
     m = matrix.shape[0]
 
-    # Load diffusion model if not already loaded
-    if _diffusion_model is None or _diffusion_model.image_size != image_size:
-        diffusion_path = os.environ.get('SMARTSPI_DIFFUSION_PATH')
-        if diffusion_path is None or not os.path.exists(diffusion_path):
-            raise FileNotFoundError(
-                "DDS requires diffusion model weights. Set SMARTSPI_DIFFUSION_PATH "
-                "environment variable to the path of your diffusion model .pth file"
-            )
-        _diffusion_model = DiffusionModel.from_checkpoint(diffusion_path, device=device)
-        _diffusion_model.eval()
-        print(f"Loaded diffusion model from {diffusion_path}")
-
-    model = _diffusion_model
-
-    # Convert to torch tensors
-    H = torch.tensor(matrix, dtype=torch.float32, device=device)
-    y = torch.tensor(measurement, dtype=torch.float32, device=device)
+    # Unit-range problem: A has unit norm, image u in [0, 1]. For Hadamard
+    # the normalised rows are orthonormal, so the projection is exact.
+    H, y, lo, span, _ = _unit_problem(matrix, measurement, device)
 
     # Check if H has orthonormal rows
     HHT_sample = H[:min(5, m), :] @ H[:min(5, m), :].T
@@ -578,19 +711,20 @@ def dds(
         x_0_pred = (x_t - sqrt_one_minus_alpha * eps) / sqrt_alpha
         x_0_pred = x_0_pred.clamp(-1, 1)
 
-        # Convert to [0, 1]
-        x_0_img = (x_0_pred.squeeze(1) + 1) / 2
+        # Tweedie estimate on the reconstruction grid, in [0, 1]
+        x_0_img = (_resample(x_0_pred, target) + 1) / 2
 
         # Project each sample onto measurement-consistent subspace
-        x_0_corrected = torch.zeros_like(x_0_img)
+        x_0_proj = torch.empty_like(x_0_img)
         for s in range(n_samples):
             x_0_flat = x_0_img[s].flatten()
-            x_0_corrected[s] = project_to_measurement(x_0_flat, y).reshape(image_size, image_size)
+            x_0_proj[s] = project_to_measurement(x_0_flat, y).reshape(x_0_img.shape[1:])
+        x_0_proj = x_0_proj.clamp(0, 1)
 
-        # Back to [-1, 1]
-        x_0_corrected = x_0_corrected.clamp(0, 1)
-        x_0_corrected = x_0_corrected * 2 - 1
-        x_0_corrected = x_0_corrected.unsqueeze(1)
+        # Lift only the correction back to the diffusion grid ([0,1] -> [-1,1]
+        # doubles it). With matching grids this is exactly 2 * x_0_proj - 1.
+        correction = _resample(x_0_proj - x_0_img, (image_size, image_size))
+        x_0_corrected = (x_0_pred + 2 * correction).clamp(-1, 1)
 
         # Re-noise to x_{t-1}
         if t > 0:
@@ -603,10 +737,8 @@ def dds(
         else:
             x_t = x_0_corrected
 
-    # Convert to [0, 1] and return posterior mean
-    x_out = (x_t.squeeze(1) + 1) / 2
-    x_out = x_out.clamp(0, 1)
-    x_out = x_out.mean(dim=0)
+    # Last projection is already measurement-consistent on the target grid
+    x_out = lo + span * x_0_proj.squeeze(1).mean(dim=0)
 
     return x_out.cpu().numpy().reshape(shape)
 

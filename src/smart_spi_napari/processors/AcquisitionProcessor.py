@@ -89,6 +89,10 @@ class AcquisitionProcessor:
         self.ridge_alpha = 1e-2
         self.tv_weight = 0.02
         self.tv_iterations = 60
+        self.dpir_noise = 0.02  # DPIR noise std, relative to image range
+        self.diffusion_prior = "auto"  # DPS/DDS: auto, mnist (32), pcam (128)
+        self.dps_guidance = 1.0  # DPS step on the residual-norm gradient
+        self.diffusion_samples = 4  # DPS/DDS posterior samples averaged
 
     @property
     def dmd_connected(self):
@@ -303,4 +307,8 @@ class AcquisitionProcessor:
             "alpha": self.ridge_alpha,
             "weight": self.tv_weight,
             "iterations": self.tv_iterations,
+            "prior": self.diffusion_prior,
+            "noise_level": self.dpir_noise,
+            "guidance_scale": self.dps_guidance,
+            "n_samples": self.diffusion_samples,
         }

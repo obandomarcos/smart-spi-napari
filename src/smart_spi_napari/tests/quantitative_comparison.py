@@ -299,7 +299,7 @@ def run_quantitative_comparison(
     if model_path and Path(model_path).exists():
         print(f"Loading diffusion model from {model_path}...")
         try:
-            from .diffusion import DiffusionModelPCam
+            from ..processors.diffusion_pcam import DiffusionModelPCam
             diffusion_model = DiffusionModelPCam.from_checkpoint(
                 model_path, device=device, use_ema=use_ema
             )

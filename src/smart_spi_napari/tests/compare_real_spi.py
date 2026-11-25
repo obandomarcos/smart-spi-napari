@@ -51,7 +51,7 @@ import pickle
 # --------------------------------------------------------------------------
 
 if __package__:
-    from .diffusion import DiffusionModelPCam
+    from ..processors.diffusion_pcam import DiffusionModelPCam
     from .reconstruction_methods import (
         DRUNetDenoiser, dpir_reconstruction, tv_reconstruction as tv_reconstruction_torch,
         dds_reconstruction, dps_reconstruction
@@ -64,7 +64,7 @@ else:
     if str(_PKG_DIR.parent) not in sys.path:
         sys.path.insert(0, str(_PKG_DIR.parent))
     _pkg = _PKG_DIR.name
-    _diffusion = __import__(f'{_pkg}.diffusion', fromlist=['DiffusionModelPCam'])
+    _diffusion = __import__('smart_spi_napari.processors.diffusion_pcam', fromlist=['DiffusionModelPCam'])
     _recon = __import__(f'{_pkg}.reconstruction_methods',
                         fromlist=['DRUNetDenoiser', 'dpir_reconstruction', 'tv_reconstruction',
                                   'dds_reconstruction', 'dps_reconstruction'])

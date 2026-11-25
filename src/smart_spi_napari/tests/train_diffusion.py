@@ -21,7 +21,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from .data import PatchCamelyonDataset
-from .diffusion import DiffusionModelPCam, EMA
+from ..processors.diffusion_pcam import DiffusionModelPCam, EMA
 
 
 def train(

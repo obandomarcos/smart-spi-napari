@@ -177,14 +177,16 @@ def test_selecting_a_method_reaches_the_processor(widget, mode):
         (Reconstruction_modes.Backprojection, set()),
         (Reconstruction_modes.Ridge, {"ridge_alpha"}),
         (Reconstruction_modes.TV, {"tv_weight", "tv_iterations"}),
-        (Reconstruction_modes.DPIR, set()),
+        (Reconstruction_modes.DPIR, {"dpir_noise"}),
+        (Reconstruction_modes.DPS, {"dps_guidance", "diffusion_samples"}),
+        (Reconstruction_modes.DDS, {"diffusion_samples"}),
     ],
 )
 def test_only_the_relevant_parameters_are_enabled(widget, mode, enabled):
     rw = widget.reconstruction_widget
     rw.method.combo.setCurrentIndex(mode.value)
 
-    names = ("ridge_alpha", "tv_weight", "tv_iterations")
+    names = rw._SPINBOXES
     active = {n for n in names if getattr(rw, n).sbox.isEnabled()}
     assert active == enabled
 
@@ -216,6 +218,27 @@ def test_reconstructing_with_tv_names_the_layer_after_the_method(widget, qtbot):
         lambda: "reconstruction (tv)" in widget.viewer.layers, timeout=60000
     )
     assert widget.viewer.layers["reconstruction (tv)"].data.shape == (order, order)
+
+
+def test_repeated_reconstructions_stack_as_numbered_layers(widget, qtbot):
+    order = 8
+    widget.h.pattern_size = order
+    widget.h.p = CSpattern("hadamard", order)
+
+    truth = widget.h.simulated_target()
+    measurement = widget.h.p.Mmatrix.astype(float) @ truth.reshape(-1) / order**2
+    widget.viewer.add_image(measurement.reshape(order, order), name="stack")
+
+    widget.reconstruction_widget.method.combo.setCurrentIndex(
+        Reconstruction_modes.Backprojection.value
+    )
+    for name in ("reconstruction (backprojection)",
+                 "reconstruction (backprojection) #2",
+                 "reconstruction (backprojection) #3"):
+        # Reconstruct from the measurement, not from the previous result
+        widget.viewer.layers.selection.active = widget.viewer.layers["stack"]
+        widget.reconstruct()
+        qtbot.waitUntil(lambda: name in widget.viewer.layers, timeout=60000)
 
 
 def test_a_placeholder_method_reports_instead_of_crashing(widget, qtbot, monkeypatch):

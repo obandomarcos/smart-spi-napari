@@ -432,7 +432,7 @@ def run_usaf_comparison(
     if Path(pcam_model_path).exists():
         print(f"Loading PCam diffusion model from {pcam_model_path}...")
         try:
-            from .diffusion import DiffusionModelPCam
+            from ..processors.diffusion_pcam import DiffusionModelPCam
             pcam_model = DiffusionModelPCam.from_checkpoint(pcam_model_path, device=device)
             pcam_model.eval()
             print(f"  Loaded PCam model (128x128, {pcam_model.num_timesteps} timesteps)")
