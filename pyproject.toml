@@ -1,7 +1,7 @@
 [project]
-name = "smart-2pm-napari"
+name = "smart-spi-napari"
 dynamic = ["version"]
-description = "A plugin for single-pixel imaging"
+description = "Single-pixel imaging: DMD pattern projection, acquisition and reconstruction, with a hardware-free simulator"
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [
@@ -29,9 +29,28 @@ dependencies = [
     "magicgui",
     "qtpy",
     "scikit-image",
+    "scipy",
+    "pillow",
+    "matplotlib",
+    "tinycss2",
 ]
 
+# The napari hub shows these as the listing's sidebar links.
+[project.urls]
+"Homepage" = "https://github.com/obandomarcos/smart-spi-napari"
+"Source Code" = "https://github.com/obandomarcos/smart-spi-napari"
+"Bug Tracker" = "https://github.com/obandomarcos/smart-spi-napari/issues"
+"Documentation" = "https://github.com/obandomarcos/smart-spi-napari#readme"
+"User Support" = "https://github.com/obandomarcos/smart-spi-napari/issues"
+
 [project.optional-dependencies]
+# The devices themselves: Windows-only, needed to drive the real microscope.
+# Without these the plugin still runs against its simulated backends.
+hardware = [
+    "nidaqmx",
+    "h5py",
+    "six",
+]
 testing = [
     "tox",
     "pytest",  # https://docs.pytest.org/en/latest/contents.html
@@ -41,8 +60,11 @@ testing = [
     "pyqt5",
 ]
 
+[project.scripts]
+smart-spi = "smart_spi_napari.launch:main"
+
 [project.entry-points."napari.manifest"]
-smart-2pm-napari = "smart_2pm_napari:napari.yaml"
+smart-spi-napari = "smart_spi_napari:napari.yaml"
 
 
 
@@ -57,11 +79,11 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-"*" = ["*.yaml"]
+"*" = ["*.yaml", "*.mplstyle"]
 
 
 [tool.setuptools.dynamic]
-version = {attr = "smart_2pm_napari.__init__.__version__"}
+version = {attr = "smart_spi_napari.__init__.__version__"}
 
 [tool.black]
 line-length = 79

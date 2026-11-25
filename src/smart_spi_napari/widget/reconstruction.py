@@ -50,9 +50,9 @@ RECONSTRUCTION_HINTS = {
     "pattern sets; on full Hadamard it only rescales.",
     "tv": "Total variation via FISTA. Edge preserving, best on noisy data; "
     "slower.",
-    "dpir": "Not implemented yet.",
-    "dps": "Not implemented yet.",
-    "dds": "Not implemented yet.",
+    "dpir": "Deep Plug-and-Play with DRUNet denoiser. Requires SMARTSPI_DRUNET_PATH.",
+    "dps": "Diffusion Posterior Sampling. Requires SMARTSPI_DIFFUSION_PATH.",
+    "dds": "Decomposed Diffusion Sampling (DDNM). Requires SMARTSPI_DIFFUSION_PATH.",
 }
 
 

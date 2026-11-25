@@ -23,8 +23,19 @@ backprojection. For an orthogonal design (Hadamard, where ``M.T @ M == L I``)
 the least-squares solution of the normalised problem *is* the backprojection,
 so every method is a refinement of the same estimate and the regularisation
 parameters are relative to the image scale rather than to the detector volts.
+
+Deep Learning Methods
+---------------------
+DPIR, DPS, and DDS require pretrained neural network weights:
+- DPIR: DRUNet denoiser weights (from DPIR paper)
+- DPS/DDS: Diffusion model weights trained on target domain
+
+Set the following environment variables to specify model paths:
+- SMARTSPI_DRUNET_PATH: Path to DRUNet weights (.pth)
+- SMARTSPI_DIFFUSION_PATH: Path to diffusion model weights (.pth)
 '''
 
+import os
 import numpy as np
 
 __all__ = [
@@ -37,6 +48,10 @@ __all__ = [
     "dps",
     "dds",
 ]
+
+# Lazy-loaded model caches
+_drunet_model = None
+_diffusion_model = None
 
 
 def available_methods():
@@ -161,40 +176,439 @@ def tv(
     return x.reshape(shape)
 
 
-def dpir(matrix, measurement, shape, **_):
+def dpir(
+    matrix,
+    measurement,
+    shape,
+    num_iters=100,
+    lambda_reg=1.0,
+    sigma_schedule='linear',
+    cg_iters=50,
+    **_,
+):
     """
     Deep Plug-and-Play Image Restoration.
 
-    Not implemented yet. Would swap the TV prox in :func:`tv` for a pretrained
-    denoiser (e.g. DRUNet) applied at a decreasing noise level.
+    Alternates between:
+    1. Proximal data step via CG (memory efficient)
+    2. Denoising step: z_k = D_sigma(x_k) using DRUNet
+
+    Parameters
+    ----------
+    matrix : (n_patterns, n_pixels) array
+        Measurement matrix.
+    measurement : (n_patterns,) array
+        Detector measurements.
+    shape : tuple
+        Output image shape.
+    num_iters : int
+        Number of HQS iterations.
+    lambda_reg : float
+        Regularization parameter.
+    sigma_schedule : str
+        'linear' or 'exponential' noise schedule.
+    cg_iters : int
+        Conjugate gradient iterations per step.
     """
-    raise NotImplementedError(
-        "DPIR is not implemented yet. Use backprojection, ridge or TV."
+    global _drunet_model
+
+    try:
+        import torch
+    except ImportError:
+        raise ImportError("DPIR requires PyTorch. Install with: pip install torch")
+
+    from .drunet import UNetRes
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+
+    # Load DRUNet model if not already loaded
+    if _drunet_model is None:
+        drunet_path = os.environ.get('SMARTSPI_DRUNET_PATH')
+        if drunet_path is None or not os.path.exists(drunet_path):
+            raise FileNotFoundError(
+                "DPIR requires DRUNet weights. Set SMARTSPI_DRUNET_PATH "
+                "environment variable to the path of drunet_gray.pth"
+            )
+
+        _drunet_model = UNetRes(
+            in_nc=2, out_nc=1, nc=[64, 128, 256, 512], nb=4,
+            act_mode='R', downsample_mode='strideconv', upsample_mode='convtranspose'
+        )
+        state_dict = torch.load(drunet_path, map_location=device, weights_only=True)
+        _drunet_model.load_state_dict(state_dict, strict=True)
+        _drunet_model = _drunet_model.to(device)
+        _drunet_model.eval()
+        print(f"Loaded DRUNet weights from {drunet_path}")
+
+    # Convert to torch tensors
+    H = torch.tensor(matrix, dtype=torch.float32, device=device)
+    y = torch.tensor(measurement, dtype=torch.float32, device=device)
+    n = shape[0] * shape[1]
+
+    # Initialize with backprojection
+    forward, adjoint, scale = _as_operator(matrix)
+    z = torch.tensor(
+        backprojection(matrix, measurement, shape).flatten(),
+        dtype=torch.float32, device=device
     )
 
+    # CG solver for (H^T H + lambda I) x = b
+    def cg_solve(b, x0, num_iter):
+        def matvec(x):
+            return H.T @ (H @ x) + lambda_reg * x
 
-def dps(matrix, measurement, shape, **_):
+        x = x0.clone()
+        r = b - matvec(x)
+        p = r.clone()
+        rsold = (r * r).sum()
+        for _ in range(num_iter):
+            Ap = matvec(p)
+            alpha = rsold / ((p * Ap).sum() + 1e-10)
+            x = x + alpha * p
+            r = r - alpha * Ap
+            rsnew = (r * r).sum()
+            if torch.sqrt(rsnew) < 1e-8:
+                break
+            p = r + (rsnew / rsold) * p
+            rsold = rsnew
+        return x
+
+    # Noise schedule for denoiser
+    if sigma_schedule == 'linear':
+        sigmas = np.linspace(0.5, 0.01, num_iters)
+    else:  # exponential
+        sigmas = np.logspace(np.log10(0.5), np.log10(0.01), num_iters)
+
+    Hty = H.T @ y
+
+    for i in range(num_iters):
+        sigma = sigmas[i]
+
+        # Data step: solve (H^T H + lambda I) x = H^T y + lambda z
+        rhs = Hty + lambda_reg * z
+        x = cg_solve(rhs, z, cg_iters)
+
+        # Denoising step
+        x_img = x.reshape(1, 1, shape[0], shape[1])
+        noise_map = torch.full_like(x_img, sigma)
+        x_input = torch.cat([x_img, noise_map], dim=1)
+
+        with torch.no_grad():
+            z_img = _drunet_model(x_input)
+
+        z = z_img.flatten()
+        z = z.clamp(0, 1)
+
+    return z.cpu().numpy().reshape(shape)
+
+
+def dps(
+    matrix,
+    measurement,
+    shape,
+    guidance_scale=1.0,
+    num_steps=100,
+    n_samples=4,
+    grad_clip=1.0,
+    **_,
+):
     """
     Diffusion Posterior Sampling.
 
-    Not implemented yet. Would guide a pretrained diffusion prior with the
-    measurement likelihood gradient at each reverse-diffusion step.
+    Guides a pretrained diffusion prior with the measurement likelihood
+    gradient at each reverse-diffusion step.
+
+    Parameters
+    ----------
+    matrix : (n_patterns, n_pixels) array
+        Measurement matrix.
+    measurement : (n_patterns,) array
+        Detector measurements.
+    shape : tuple
+        Output image shape.
+    guidance_scale : float
+        Guidance strength (typical: 0.1 - 1.0).
+    num_steps : int
+        Number of diffusion steps.
+    n_samples : int
+        Number of posterior samples to average.
+    grad_clip : float
+        Gradient clipping threshold.
     """
-    raise NotImplementedError(
-        "DPS is not implemented yet. Use backprojection, ridge or TV."
+    global _diffusion_model
+
+    try:
+        import torch
+    except ImportError:
+        raise ImportError("DPS requires PyTorch. Install with: pip install torch")
+
+    from .diffusion import DiffusionModel
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    image_size = shape[0]
+
+    # Load diffusion model if not already loaded
+    if _diffusion_model is None or _diffusion_model.image_size != image_size:
+        diffusion_path = os.environ.get('SMARTSPI_DIFFUSION_PATH')
+        if diffusion_path is None or not os.path.exists(diffusion_path):
+            raise FileNotFoundError(
+                "DPS requires diffusion model weights. Set SMARTSPI_DIFFUSION_PATH "
+                "environment variable to the path of your diffusion model .pth file"
+            )
+        _diffusion_model = DiffusionModel.from_checkpoint(diffusion_path, device=device)
+        _diffusion_model.eval()
+        print(f"Loaded diffusion model from {diffusion_path}")
+
+    model = _diffusion_model
+
+    # Convert to torch tensors
+    H = torch.tensor(matrix, dtype=torch.float32, device=device)
+    y = torch.tensor(measurement, dtype=torch.float32, device=device)
+
+    # Clamp num_steps to valid range
+    num_steps = min(num_steps, model.num_timesteps)
+    num_steps = max(num_steps, 1)
+
+    # Initialize n_samples from noise
+    x_t = torch.randn(n_samples, 1, image_size, image_size, device=device, dtype=torch.float32)
+
+    # Create timestep schedule
+    step_size = max(1, model.num_timesteps // num_steps)
+    timesteps = list(range(model.num_timesteps - 1, -1, -step_size))
+    if timesteps[-1] != 0:
+        timesteps.append(0)
+
+    n_total_steps = len(timesteps)
+
+    for i, t in enumerate(timesteps):
+        t_tensor = torch.tensor([t], device=device)
+        t_prev = timesteps[i + 1] if i + 1 < len(timesteps) else 0
+
+        # Enable gradients for guidance
+        x_t = x_t.detach().requires_grad_(True)
+
+        # Predict noise for all samples
+        t_batch = t_tensor.float().expand(n_samples)
+        eps = model.model(x_t, t_batch)
+
+        sqrt_alpha_t = model.sqrt_alphas_cumprod[t]
+        sqrt_one_minus_alpha_t = model.sqrt_one_minus_alphas_cumprod[t]
+
+        # Noise-level scaling from DPS paper
+        progress = i / max(n_total_steps - 1, 1)
+        current_guidance = guidance_scale * sqrt_one_minus_alpha_t.item()
+
+        x_0_pred = (x_t - sqrt_one_minus_alpha_t * eps) / sqrt_alpha_t
+
+        # Convert to [0, 1] for measurement
+        x_0_01 = (x_0_pred.squeeze(1) + 1) / 2
+
+        # Compute measurement loss
+        total_loss = 0
+        for s in range(n_samples):
+            x_0_flat = x_0_01[s].flatten()
+            residual = y - H @ x_0_flat
+            total_loss = total_loss + 0.5 * (residual ** 2).sum()
+
+        # Compute gradient w.r.t. x_t
+        grad = torch.autograd.grad(total_loss, x_t)[0]
+
+        # Detach for sampling step
+        x_t = x_t.detach()
+        eps = eps.detach()
+
+        # Gradient clipping
+        if grad_clip > 0:
+            grad = grad.clamp(-grad_clip, grad_clip)
+
+        # NaN check
+        if torch.isnan(grad).any():
+            grad = torch.zeros_like(grad)
+
+        # DDIM deterministic sampling step
+        if t_prev > 0:
+            sqrt_alpha_prev = model.sqrt_alphas_cumprod[t_prev]
+            sqrt_one_minus_alpha_prev = model.sqrt_one_minus_alphas_cumprod[t_prev]
+
+            x_0_pred_detached = (x_t - sqrt_one_minus_alpha_t * eps) / sqrt_alpha_t
+            x_0_pred_detached = x_0_pred_detached.clamp(-1, 1)
+            x_t = sqrt_alpha_prev * x_0_pred_detached + sqrt_one_minus_alpha_prev * eps
+            x_t = x_t - current_guidance * grad
+        else:
+            x_0_pred_detached = (x_t - sqrt_one_minus_alpha_t * eps) / sqrt_alpha_t
+            x_t = x_0_pred_detached - current_guidance * grad
+
+        # NaN fallback
+        if torch.isnan(x_t).any():
+            if t_prev > 0:
+                x_t = sqrt_alpha_prev * x_0_pred_detached + sqrt_one_minus_alpha_prev * eps
+            else:
+                x_t = x_0_pred_detached
+
+    # Convert to [0, 1] and return posterior mean
+    x_out = (x_t.squeeze(1) + 1) / 2
+    x_out = x_out.clamp(0, 1)
+    x_out = x_out.mean(dim=0)
+
+    return x_out.cpu().numpy().reshape(shape)
+
+
+def dds(
+    matrix,
+    measurement,
+    shape,
+    num_steps=100,
+    n_samples=4,
+    cg_iters=20,
+    **_,
+):
+    """
+    Decomposed Diffusion Sampling (DDNM-style).
+
+    At each step:
+    1. Project x_0 estimate onto measurement-consistent subspace
+    2. Use diffusion model for null-space component
+
+    Parameters
+    ----------
+    matrix : (n_patterns, n_pixels) array
+        Measurement matrix.
+    measurement : (n_patterns,) array
+        Detector measurements.
+    shape : tuple
+        Output image shape.
+    num_steps : int
+        Number of diffusion steps.
+    n_samples : int
+        Number of posterior samples to average.
+    cg_iters : int
+        CG iterations for projection.
+    """
+    global _diffusion_model
+
+    try:
+        import torch
+    except ImportError:
+        raise ImportError("DDS requires PyTorch. Install with: pip install torch")
+
+    from .diffusion import DiffusionModel
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    image_size = shape[0]
+    m = matrix.shape[0]
+
+    # Load diffusion model if not already loaded
+    if _diffusion_model is None or _diffusion_model.image_size != image_size:
+        diffusion_path = os.environ.get('SMARTSPI_DIFFUSION_PATH')
+        if diffusion_path is None or not os.path.exists(diffusion_path):
+            raise FileNotFoundError(
+                "DDS requires diffusion model weights. Set SMARTSPI_DIFFUSION_PATH "
+                "environment variable to the path of your diffusion model .pth file"
+            )
+        _diffusion_model = DiffusionModel.from_checkpoint(diffusion_path, device=device)
+        _diffusion_model.eval()
+        print(f"Loaded diffusion model from {diffusion_path}")
+
+    model = _diffusion_model
+
+    # Convert to torch tensors
+    H = torch.tensor(matrix, dtype=torch.float32, device=device)
+    y = torch.tensor(measurement, dtype=torch.float32, device=device)
+
+    # Check if H has orthonormal rows
+    HHT_sample = H[:min(5, m), :] @ H[:min(5, m), :].T
+    is_row_orthonormal = torch.allclose(
+        HHT_sample, torch.eye(min(5, m), device=device), atol=1e-5
     )
 
+    def project_to_measurement(x_flat, y_target):
+        """Project x to satisfy Hx = y."""
+        residual = y_target - H @ x_flat
 
-def dds(matrix, measurement, shape, **_):
-    """
-    Decomposed Diffusion Sampling.
+        if is_row_orthonormal:
+            # Direct projection: x + H.T @ (y - H @ x)
+            return x_flat + H.T @ residual
+        else:
+            # CG to solve H H^T z = residual, then x_corrected = x + H^T z
+            def matvec(z):
+                return H @ (H.T @ z)
 
-    Not implemented yet. Would run the reverse diffusion in a decomposed
-    subspace, with a Krylov data-consistency solve per step.
-    """
-    raise NotImplementedError(
-        "DDS is not implemented yet. Use backprojection, ridge or TV."
-    )
+            z = torch.zeros(m, device=device)
+            r = residual - matvec(z)
+            p = r.clone()
+            rsold = (r * r).sum()
+
+            for _ in range(cg_iters):
+                Ap = matvec(p)
+                alpha = rsold / ((p * Ap).sum() + 1e-10)
+                z = z + alpha * p
+                r = r - alpha * Ap
+                rsnew = (r * r).sum()
+                if torch.sqrt(rsnew) < 1e-8:
+                    break
+                p = r + (rsnew / rsold) * p
+                rsold = rsnew
+
+            return x_flat + H.T @ z
+
+    # Clamp num_steps
+    num_steps = min(num_steps, model.num_timesteps)
+    num_steps = max(num_steps, 1)
+
+    # Initialize n_samples from noise
+    x_t = torch.randn(n_samples, 1, image_size, image_size, device=device)
+
+    # Step size for subsampled diffusion
+    step_size = max(1, model.num_timesteps // num_steps)
+    timesteps = list(range(model.num_timesteps - 1, -1, -step_size))
+    if timesteps[-1] != 0:
+        timesteps.append(0)
+
+    for t in timesteps:
+        t_tensor = torch.tensor([t], device=device)
+
+        # Predict noise for all samples
+        with torch.no_grad():
+            t_batch = t_tensor.float().expand(n_samples)
+            eps = model.model(x_t, t_batch)
+
+        # Estimate x_0
+        sqrt_alpha = model.sqrt_alphas_cumprod[t]
+        sqrt_one_minus_alpha = model.sqrt_one_minus_alphas_cumprod[t]
+        x_0_pred = (x_t - sqrt_one_minus_alpha * eps) / sqrt_alpha
+        x_0_pred = x_0_pred.clamp(-1, 1)
+
+        # Convert to [0, 1]
+        x_0_img = (x_0_pred.squeeze(1) + 1) / 2
+
+        # Project each sample onto measurement-consistent subspace
+        x_0_corrected = torch.zeros_like(x_0_img)
+        for s in range(n_samples):
+            x_0_flat = x_0_img[s].flatten()
+            x_0_corrected[s] = project_to_measurement(x_0_flat, y).reshape(image_size, image_size)
+
+        # Back to [-1, 1]
+        x_0_corrected = x_0_corrected.clamp(0, 1)
+        x_0_corrected = x_0_corrected * 2 - 1
+        x_0_corrected = x_0_corrected.unsqueeze(1)
+
+        # Re-noise to x_{t-1}
+        if t > 0:
+            t_prev = max(0, t - step_size)
+            sqrt_alpha_prev = model.sqrt_alphas_cumprod[t_prev]
+            sqrt_one_minus_alpha_prev = model.sqrt_one_minus_alphas_cumprod[t_prev]
+
+            noise = torch.randn_like(x_t)
+            x_t = sqrt_alpha_prev * x_0_corrected + sqrt_one_minus_alpha_prev * noise
+        else:
+            x_t = x_0_corrected
+
+    # Convert to [0, 1] and return posterior mean
+    x_out = (x_t.squeeze(1) + 1) / 2
+    x_out = x_out.clamp(0, 1)
+    x_out = x_out.mean(dim=0)
+
+    return x_out.cpu().numpy().reshape(shape)
 
 
 #: Menu order matches Reconstruction_modes in the acquisition widget.
