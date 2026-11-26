@@ -51,6 +51,10 @@ hardware = [
     "h5py",
     "six",
 ]
+# DPIR, DPS and DDS (learned priors). Everything else runs without torch.
+learned = [
+    "torch>=1.11",
+]
 testing = [
     "tox",
     "pytest",  # https://docs.pytest.org/en/latest/contents.html

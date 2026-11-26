@@ -17,7 +17,34 @@ from smart_spi_napari.processors.reconstruction import (
 
 ORDER = 16
 IMPLEMENTED = ("backprojection", "ridge", "tv")
-PLACEHOLDERS = ("dpir", "dps", "dds")
+LEARNED = ("dpir", "dps", "dds")
+
+# Learned methods: small, seeded runs so the suite stays fast. The diffusion
+# methods use the bundled MNIST prior (32x32, resampled to ORDER).
+LEARNED_PARAMS = {
+    "dpir": {},
+    "dps": {"prior": "mnist", "num_steps": 50, "n_samples": 2},
+    "dds": {"prior": "mnist", "num_steps": 50, "n_samples": 2},
+}
+
+
+def _weights_present(method):
+    from smart_spi_napari.processors.reconstruction import (
+        _WEIGHTS_DIR,
+        DIFFUSION_PRIORS,
+    )
+    import os
+
+    name = "drunet_gray.pth" if method == "dpir" else DIFFUSION_PRIORS["mnist"][0]
+    return os.path.exists(os.path.join(_WEIGHTS_DIR, name))
+
+
+def run_learned(matrix, y, shape, method):
+    torch = pytest.importorskip("torch")
+    if not _weights_present(method):
+        pytest.skip(f"{method} weights are not bundled in this checkout")
+    torch.manual_seed(0)
+    return reconstruct(matrix, y, shape, method, **LEARNED_PARAMS[method])
 
 
 @pytest.fixture(scope="module")
@@ -59,11 +86,56 @@ def test_implemented_methods_return_the_right_shape(problem, method):
     assert np.isfinite(image).all()
 
 
-@pytest.mark.parametrize("method", PLACEHOLDERS)
-def test_placeholder_methods_say_so_instead_of_returning_junk(problem, method):
+@pytest.mark.parametrize("method", LEARNED)
+def test_learned_methods_return_a_comparable_image(problem, method):
+    """Right shape, finite, and on the same brightness scale as the others."""
     matrix, truth = problem
-    with pytest.raises(NotImplementedError, match="not implemented yet"):
-        reconstruct(matrix, measure(matrix, truth), truth.shape, method)
+    image = run_learned(matrix, measure(matrix, truth), truth.shape, method)
+    assert image.shape == truth.shape
+    assert np.isfinite(image).all()
+    assert 0.5 < image.max() / truth.max() < 1.5
+
+
+def test_dpir_matches_noise_free_hadamard_data(problem):
+    """With a full orthogonal set the data pins the image; DPIR must keep it."""
+    matrix, truth = problem
+    image = run_learned(matrix, measure(matrix, truth), truth.shape, "dpir")
+    assert rmse(image, truth) < 0.03  # measured ~0.010
+
+
+def test_dpir_beats_backprojection_on_noisy_data(problem):
+    matrix, truth = problem
+    y = measure(matrix, truth, noise=0.004, seed=1)
+    base = reconstruct(matrix, y, truth.shape, "backprojection")
+    denoised = run_learned(matrix, y, truth.shape, "dpir")
+    assert rmse(denoised, truth) < rmse(base, truth)  # ~0.053 vs ~0.059
+
+
+def test_dps_follows_full_hadamard_data(problem):
+    """
+    Regression test: DPS used to compare raw-unit measurements against a
+    [0, 1] image with unnormalised patterns, so its gradient was clipped to
+    a sign and the sample ignored the data (correlation ~0.1 with the truth).
+    """
+    matrix, truth = problem
+    image = run_learned(matrix, measure(matrix, truth), truth.shape, "dps")
+    correlation = np.corrcoef(image.ravel(), truth.ravel())[0, 1]
+    assert correlation > 0.95  # measured ~0.999
+
+
+def test_dds_is_consistent_with_full_hadamard_data(problem):
+    """DDS projects onto the measurements; a full set leaves one solution."""
+    matrix, truth = problem
+    image = run_learned(matrix, measure(matrix, truth), truth.shape, "dds")
+    assert rmse(image, truth) < 0.01  # measured ~0.001
+
+
+def test_diffusion_prior_resolution_need_not_match(problem):
+    """The 32x32 MNIST prior reconstructs a 16x16 image (Tweedie resampled)."""
+    matrix, truth = problem
+    assert truth.shape != (32, 32)
+    image = run_learned(matrix, measure(matrix, truth), truth.shape, "dds")
+    assert image.shape == truth.shape
 
 
 def test_unknown_method_is_rejected(problem):

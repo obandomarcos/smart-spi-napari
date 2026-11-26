@@ -258,13 +258,19 @@ class ReconstructionWidget(QWidget):
             return
 
         method = self.selected_method()
-        measurement = source._layer.data.flatten()
+        measured = source._layer
+        measurement = measured.data.flatten()
 
         def update_acquisition_image(stack):
             # A new layer per run, numbered per method, so runs (e.g. DPS
             # with different guidance) stack up instead of overwriting.
             name = self._next_layer_name(f"reconstruction ({method})")
             source.show_image(stack, fullname=name)
+            # Adding a layer selects it; give the selection back to the
+            # measurement so pressing Reconstruct again (e.g. with another
+            # method) reconstructs the data, not the previous result.
+            if measured in self.viewer.layers:
+                self.viewer.layers.selection.active = measured
             print(f"Reconstruction completed with {method}: {name}")
             source.refresh_plot()
             _free_memory()

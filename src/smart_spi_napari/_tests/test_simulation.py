@@ -124,7 +124,7 @@ def test_chopper_rejects_a_non_square_pulse_count():
 
 def test_reconstruct_rejects_a_mismatched_measurement():
     processor = make_processor()
-    with pytest.raises(ValueError, match="Rebuild the sequence"):
+    with pytest.raises(ValueError, match="Rebuild the pattern set"):
         processor.reconstruct(np.zeros(7))
 
 

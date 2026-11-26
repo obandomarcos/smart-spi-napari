@@ -10,11 +10,19 @@ import os
 from pathlib import Path
 
 import napari
+import numpy as np
 import scipy.io
 from magicgui.types import FileDialogMode
 from magicgui.widgets import FileEdit
 from napari.qt.threading import thread_worker
-from qtpy.QtWidgets import QPushButton, QVBoxLayout, QWidget
+from qtpy.QtWidgets import QFileDialog, QPushButton, QVBoxLayout, QWidget
+
+from ..processors.user_data import (
+    ground_truth_source,
+    load_measurement,
+    load_pattern_matrix,
+    measurement_image,
+)
 
 from .plot import SliceWidget
 from .style import HintLabel, SectionBox, plugin_font
@@ -68,6 +76,42 @@ class MeasurementWidget(QWidget):
             self.show_target_button.clicked.connect(self.show_target)
             acquire.addWidget(self.show_target_button)
         layout.addWidget(acquire)
+
+        # -- own data --------------------------------------------------------
+        own = SectionBox("Your own data", viewer=viewer)
+        self.load_measurement_button = QPushButton("Load measurement...")
+        self.load_measurement_button.clicked.connect(
+            lambda: self._ask_and_load(
+                "Load measurement", self.load_measurement_file
+            )
+        )
+        own.addWidget(self.load_measurement_button)
+        self.load_matrix_button = QPushButton("Load pattern matrix...")
+        self.load_matrix_button.clicked.connect(
+            lambda: self._ask_and_load(
+                "Load pattern matrix", self.load_pattern_matrix_file
+            )
+        )
+        own.addWidget(self.load_matrix_button)
+        self.load_truth_button = QPushButton("Load ground truth...")
+        self.load_truth_button.clicked.connect(
+            lambda: self._ask_and_load(
+                "Load ground truth image", self.load_ground_truth_file,
+                images=True,
+            )
+        )
+        own.addWidget(self.load_truth_button)
+        self.own_data_status = HintLabel(
+            "Measurement: one value per pattern (.mat/.npy/.npz/.csv/.txt). "
+            "Pattern matrix: one flattened pattern per row; only needed if the "
+            "patterns are not a set built in the Patterns tab. Ground truth: "
+            "a reference image"
+            + (", which the simulator then measures." if self.h.simulate else ".")
+            ,
+            viewer=viewer,
+        )
+        own.addWidget(self.own_data_status)
+        layout.addWidget(own)
 
         # -- save ------------------------------------------------------------
         save = SectionBox("Save", viewer=viewer)
@@ -170,6 +214,89 @@ class MeasurementWidget(QWidget):
         if selected is not None:
             self.viewer.layers.selection.active = selected
         print(f"Simulated target shown at {target.shape[0]}x{target.shape[1]}")
+
+    # -- own data ------------------------------------------------------------
+
+    _DATA_FILTER = "Data (*.mat *.npy *.npz *.csv *.txt);;All files (*)"
+    _IMAGE_FILTER = (
+        "Images and data (*.png *.tif *.tiff *.jpg *.jpeg *.bmp "
+        "*.mat *.npy *.npz *.csv *.txt);;All files (*)"
+    )
+
+    def _ask_and_load(self, title, loader, images=False):
+        path, _ = QFileDialog.getOpenFileName(
+            self, title, str(self.folder_chooser.value),
+            self._IMAGE_FILTER if images else self._DATA_FILTER,
+        )
+        if not path:
+            return None
+        try:
+            return loader(path)
+        except Exception as exc:  # a bad file must not take napari down
+            self._report(exc)
+            return None
+
+    def load_measurement_file(self, path, key=None):
+        """
+        Add a measurement recorded elsewhere as a layer, selected so that
+        Reconstruct acts on it. Its values must be in pattern order, matching
+        the rows of the pattern set in use.
+        """
+        y = load_measurement(path, key=key)
+        name = Path(path).stem
+        layer = self.show_image(measurement_image(y), fullname=name)
+        self.viewer.layers.selection.active = layer
+
+        rows = np.shape(self.h.p.Mmatrix)[0] if self.h.p is not None else None
+        note = f"Loaded measurement '{name}': {y.size} values."
+        if rows is not None and rows != y.size:
+            note += (
+                f" The current pattern set has {rows} patterns: build the "
+                "matching set or load its pattern matrix before reconstructing."
+            )
+        self.own_data_status.setText(note)
+        print(note)
+        self.refresh_plot()
+        return layer
+
+    def load_pattern_matrix_file(self, path, key=None):
+        """Reconstruct with a pattern matrix from a file (patterns as rows)."""
+        matrix = load_pattern_matrix(path, key=key)
+        self.h.use_pattern_matrix(matrix)
+        side = self.h.pattern_size
+        note = (
+            f"Using pattern matrix '{Path(path).name}': {matrix.shape[0]} "
+            f"patterns of {side}x{side} pixels."
+        )
+        self.own_data_status.setText(note)
+        print(note)
+        return matrix
+
+    def load_ground_truth_file(self, path, key=None):
+        """
+        Add a reference image at the current reconstruction size. In
+        simulation it also becomes the object the detector measures.
+        """
+        from ..hardware import load_phantom
+
+        n = int(self.h.pattern_size)
+        source = ground_truth_source(path, key=key)
+        image = load_phantom(source, n)
+        selected = self.viewer.layers.selection.active
+        layer = self.show_image(
+            image, fullname=f"ground truth ({Path(path).stem})", hold=True
+        )
+        if selected is not None:
+            self.viewer.layers.selection.active = selected
+
+        note = f"Ground truth '{Path(path).name}' shown at {n}x{n}"
+        if self.h.use_ground_truth(source):
+            note += "; the simulator now measures it."
+        else:
+            note += "."
+        self.own_data_status.setText(note)
+        print(note)
+        return layer
 
     def save_measurement(self):
         if len(self.viewer.layers) == 0:

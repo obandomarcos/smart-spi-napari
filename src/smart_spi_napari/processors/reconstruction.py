@@ -115,7 +115,7 @@ def _load_diffusion(prior, shape, method, device):
         try:
             checkpoint = torch.load(path, map_location='cpu', mmap=True,
                                     weights_only=False)
-        except RuntimeError:  # legacy (non-zip) format cannot be mmapped
+        except (RuntimeError, TypeError):  # legacy format, or torch < 2.1
             checkpoint = torch.load(path, map_location='cpu', weights_only=False)
         state = checkpoint.get('model_state_dict') or \
             checkpoint.get('ema_state_dict', {}).get('shadow', {})
@@ -457,7 +457,7 @@ def dps(
     matrix,
     measurement,
     shape,
-    guidance_scale=1.0,
+    guidance_scale=10.0,
     num_steps=100,
     n_samples=4,
     grad_clip=0.0,
@@ -485,8 +485,11 @@ def dps(
     shape : tuple
         Output image shape.
     guidance_scale : float
-        Step on the residual-norm gradient, zeta in the DPS paper
-        (typical: 0.3 - 1.0).
+        Step on the residual-norm gradient, zeta in the DPS paper. The
+        paper's ~1 is for 256x256 images and ~1000 steps; at 16-128 px and
+        50-100 steps the pull towards the data needs ~10 (on a full 16x16
+        Hadamard: zeta 1 -> correlation 0.13 with the truth, 10 -> 0.999,
+        100 overshoots -> 0.99 with a larger residual).
     num_steps : int
         Number of diffusion steps.
     n_samples : int
