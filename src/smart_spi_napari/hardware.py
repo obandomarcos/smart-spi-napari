@@ -147,14 +147,40 @@ def available_phantoms():
     return ["blobs", *sorted(_SKIMAGE_PHANTOMS)]
 
 
+#: ITU-R BT.709 luminance weights, as skimage.color.rgb2gray uses.
+_LUMINANCE = np.array([0.2125, 0.7154, 0.0721])
+
+
+def _to_grayscale(image):
+    """
+    Colour -> single channel, by luminance.
+
+    Handles gray (H, W), gray+alpha (H, W, 2), RGB (H, W, 3) and RGBA
+    (H, W, 4), plus the channels-first layouts (C, H, W) numpy/torch arrays
+    often use. Alpha is dropped. A stack of images (e.g. a multi-page TIFF)
+    is refused rather than misread as colour.
+    """
+    image = np.squeeze(np.asarray(image))
+    if image.ndim == 2:
+        return image
+    if image.ndim != 3:
+        raise ValueError(f"Expected a 2-D image, got shape {image.shape}.")
+    if image.shape[-1] not in (2, 3, 4) and image.shape[0] in (2, 3, 4):
+        image = np.moveaxis(image, 0, -1)  # channels-first -> channels-last
+    channels = image.shape[-1]
+    if channels == 2:  # gray + alpha
+        return image[..., 0]
+    if channels in (3, 4):  # RGB(A): drop alpha, luminance
+        return image[..., :3].astype(float) @ _LUMINANCE
+    raise ValueError(
+        f"Cannot read an image of shape {image.shape}: it looks like a stack "
+        "of images, not a colour image. Save a single 2-D image."
+    )
+
+
 def _to_grayscale_float(image):
-    """Any image -> 2-D float array scaled to [0, 1]."""
-    image = np.asarray(image)
-    if image.ndim == 3:
-        # Drop alpha, then use luminance weights for RGB.
-        image = image[..., :3]
-        image = image @ np.array([0.2125, 0.7154, 0.0721])
-    image = image.astype(float)
+    """Any image (gray or colour) -> 2-D float array scaled to [0, 1]."""
+    image = _to_grayscale(image).astype(float)
     span = image.max() - image.min()
     if span == 0:
         return np.zeros_like(image)
@@ -249,7 +275,12 @@ def _load_file(path):
     except ImportError:
         from PIL import Image
 
-        return np.asarray(Image.open(path))
+        with Image.open(path) as img:
+            # Palette / 1-bit / CMYK images: expand to plain RGB(A) first,
+            # so the luminance conversion sees real colours, not indices.
+            if img.mode not in ("L", "LA", "RGB", "RGBA", "I", "I;16", "F"):
+                img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+            return np.asarray(img)
 
 
 # --------------------------------------------------------------------------

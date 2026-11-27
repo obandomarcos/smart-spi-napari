@@ -1,5 +1,7 @@
 """
-DDPM Diffusion Model for grayscale images.
+DDPM diffusion model for grayscale images (the PCam prior, 64/128 px).
+
+The MNIST prior uses a smaller UNet: see diffusion_mnist.py.
 
 Implements a UNet-based denoising diffusion probabilistic model (DDPM)
 for learning the score function of images. Supports both 64x64 and 128x128.
@@ -542,3 +544,7 @@ class DiffusionModel(nn.Module):
             print(f"Loaded weights from {path}")
 
         return model
+
+
+#: Name used by the comparison scripts in tests/.
+DiffusionModelPCam = DiffusionModel

@@ -89,11 +89,48 @@ class AcquisitionProcessor:
         self.ridge_alpha = 1e-2
         self.tv_weight = 0.02
         self.tv_iterations = 60
+        self.dpir_noise = 0.02  # DPIR noise std, relative to image range
+        self.diffusion_prior = "auto"  # DPS/DDS: auto, mnist (32), pcam (128)
+        self.dps_guidance = 10.0  # DPS step on the residual-norm gradient
+        self.diffusion_samples = 4  # DPS/DDS posterior samples averaged
 
     @property
     def dmd_connected(self):
         """True once init_dmd() has succeeded."""
         return getattr(self.dmd1, "DMDconnected", False)
+
+    def use_pattern_matrix(self, matrix):
+        """
+        Reconstruct with a pattern matrix recorded elsewhere.
+
+        ``matrix`` is ``(n_patterns, side**2)``, one flattened pattern per row
+        (see :func:`processors.user_data.load_pattern_matrix`). It replaces
+        the current pattern set for reconstruction only; nothing is sent to
+        the DMD, and building patterns in the Patterns tab replaces it again.
+        """
+        matrix = np.asarray(matrix, dtype=float)
+        side = int(round(np.sqrt(matrix.shape[1])))
+        if matrix.ndim != 2 or side * side != matrix.shape[1]:
+            raise ValueError(
+                f"Pattern matrix must be (n_patterns, side**2), got {matrix.shape}."
+            )
+        self.sequence_type = 'from_matrix'
+        self.pattern_size = side
+        self.number_of_patterns = matrix.shape[0]
+        self.p = CSpattern('from_matrix', ext_M=matrix)
+        return self.p
+
+    def use_ground_truth(self, source):
+        """
+        Set the object the simulator images (a path, sample name or array).
+
+        On real hardware there is nothing to set; the ground truth is only a
+        reference layer then. Returns True if the simulator now images it.
+        """
+        if not self.simulate:
+            return False
+        self.daq.phantom = source
+        return True
 
     def simulated_target(self):
         """
@@ -281,8 +318,9 @@ class AcquisitionProcessor:
         if matrix.shape[0] != meas.shape[0]:
             raise ValueError(
                 f"Measurement has {meas.shape[0]} points but the pattern matrix "
-                f"has {matrix.shape[0]} rows. Rebuild the sequence to match the "
-                "acquired data."
+                f"has {matrix.shape[0]} rows. Rebuild the pattern set that "
+                "acquired the data, or load its pattern matrix (Measure tab, "
+                "'Your own data')."
             )
 
         settings = self.reconstruction_params()
@@ -303,4 +341,8 @@ class AcquisitionProcessor:
             "alpha": self.ridge_alpha,
             "weight": self.tv_weight,
             "iterations": self.tv_iterations,
+            "prior": self.diffusion_prior,
+            "noise_level": self.dpir_noise,
+            "guidance_scale": self.dps_guidance,
+            "n_samples": self.diffusion_samples,
         }

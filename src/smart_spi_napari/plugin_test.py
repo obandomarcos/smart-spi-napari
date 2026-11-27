@@ -8,7 +8,7 @@ smart_spi_napari.plugin_test`` still works and does the same thing.
 
 import sys
 
-from .launch import main
+from smart_spi_napari.launch import main
 
 if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))

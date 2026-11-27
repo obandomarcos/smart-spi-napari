@@ -177,14 +177,16 @@ def test_selecting_a_method_reaches_the_processor(widget, mode):
         (Reconstruction_modes.Backprojection, set()),
         (Reconstruction_modes.Ridge, {"ridge_alpha"}),
         (Reconstruction_modes.TV, {"tv_weight", "tv_iterations"}),
-        (Reconstruction_modes.DPIR, set()),
+        (Reconstruction_modes.DPIR, {"dpir_noise"}),
+        (Reconstruction_modes.DPS, {"dps_guidance", "diffusion_samples"}),
+        (Reconstruction_modes.DDS, {"diffusion_samples"}),
     ],
 )
 def test_only_the_relevant_parameters_are_enabled(widget, mode, enabled):
     rw = widget.reconstruction_widget
     rw.method.combo.setCurrentIndex(mode.value)
 
-    names = ("ridge_alpha", "tv_weight", "tv_iterations")
+    names = rw._SPINBOXES
     active = {n for n in names if getattr(rw, n).sbox.isEnabled()}
     assert active == enabled
 
@@ -218,14 +220,42 @@ def test_reconstructing_with_tv_names_the_layer_after_the_method(widget, qtbot):
     assert widget.viewer.layers["reconstruction (tv)"].data.shape == (order, order)
 
 
-def test_a_placeholder_method_reports_instead_of_crashing(widget, qtbot, monkeypatch):
+def test_repeated_reconstructions_stack_as_numbered_layers(widget, qtbot):
+    order = 8
+    widget.h.pattern_size = order
+    widget.h.p = CSpattern("hadamard", order)
+
+    truth = widget.h.simulated_target()
+    measurement = widget.h.p.Mmatrix.astype(float) @ truth.reshape(-1) / order**2
+    widget.viewer.add_image(measurement.reshape(order, order), name="stack")
+
+    widget.reconstruction_widget.method.combo.setCurrentIndex(
+        Reconstruction_modes.Backprojection.value
+    )
+    widget.viewer.layers.selection.active = widget.viewer.layers["stack"]
+    for name in ("reconstruction (backprojection)",
+                 "reconstruction (backprojection) #2",
+                 "reconstruction (backprojection) #3"):
+        # No reselecting: the measurement stays selected after each run
+        widget.reconstruct()
+        qtbot.waitUntil(lambda: name in widget.viewer.layers, timeout=60000)
+        assert widget.viewer.layers.selection.active.name == "stack"
+
+
+def test_a_failing_method_reports_instead_of_crashing(
+    widget, qtbot, monkeypatch, tmp_path
+):
+    """A method that raises (here: DPS without its weights) is reported."""
+    pytest.importorskip("torch")
     reported = []
     monkeypatch.setattr(
         widget.reconstruction_widget, "_report", reported.append
     )
+    missing = tmp_path / "no_such_checkpoint.pt"
+    monkeypatch.setenv("SMARTSPI_DIFFUSION_PATH", str(missing))
 
     # 4x4 measurement against a matching order-4 pattern set, so the failure
-    # under test is the missing method rather than a size mismatch.
+    # under test is the missing weights rather than a size mismatch.
     widget.h.pattern_size = 4
     widget.h.p = CSpattern("hadamard", 4)
     widget.viewer.add_image(np.zeros((4, 4)), name="stack")
@@ -235,8 +265,8 @@ def test_a_placeholder_method_reports_instead_of_crashing(widget, qtbot, monkeyp
     widget.reconstruct()
 
     qtbot.waitUntil(lambda: bool(reported), timeout=30000)
-    assert isinstance(reported[0], NotImplementedError)
-    assert "DPS is not implemented yet" in str(reported[0])
+    assert isinstance(reported[0], FileNotFoundError)
+    assert str(missing) in str(reported[0])
 
 
 def test_save_measurement_writes_a_mat_file(widget, tmp_path):
