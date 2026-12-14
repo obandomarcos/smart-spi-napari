@@ -11,8 +11,6 @@ detector channel, reconstruct the image — classically or with learned priors.
 Runs fully simulated without a microscope, and reconstructs measurements
 recorded elsewhere.
 
-![The SMART-SPI widget docked in napari, showing a reconstruction](docs/images/overview.png)
-
 <!-- Images use relative paths and markdown syntax on purpose: raw <img> tags with
 relative src break in a private repo. If the repo goes public on the napari hub,
 switch to absolute raw.githubusercontent.com URLs. Figures are generated with
