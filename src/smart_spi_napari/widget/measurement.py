@@ -103,8 +103,10 @@ class MeasurementWidget(QWidget):
         own.addWidget(self.load_truth_button)
         self.own_data_status = HintLabel(
             "Measurement: one value per pattern (.mat/.npy/.npz/.csv/.txt). "
-            "Pattern matrix: one flattened pattern per row; only needed if the "
-            "patterns are not a set built in the Patterns tab. Ground truth: "
+            "Pattern matrix: one flattened pattern per row, as many rows as "
+            "measured values (fewer than pixels is fine for a subsampled set); "
+            "only needed if the patterns are not a set built in the Patterns "
+            "tab. Ground truth: "
             "a reference image"
             + (", which the simulator then measures." if self.h.simulate else ".")
             ,
@@ -266,7 +268,12 @@ class MeasurementWidget(QWidget):
         side = self.h.pattern_size
         note = (
             f"Using pattern matrix '{Path(path).name}': {matrix.shape[0]} "
-            f"patterns of {side}x{side} pixels."
+            f"patterns of {side}x{side} pixels"
+            + (
+                f" (subsampled, s/N = {matrix.shape[0]}/{side**2} = "
+                f"{matrix.shape[0] / side**2:.3f}; use ridge, TV or DPIR)."
+                if matrix.shape[0] < side * side else "."
+            )
         )
         self.own_data_status.setText(note)
         print(note)

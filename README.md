@@ -20,12 +20,42 @@ python docs/make_figures.py -->
 
 ## Install
 
+napari is not a dependency of the plugin, so install it first, preferably in a
+fresh environment:
+
 ```bash
-pip install smart-spi-napari                # backprojection, ridge, TV
-pip install "smart-spi-napari[learned]"     # + PyTorch for DPIR, DPS, DDS
-pip install "smart-spi-napari[hardware]"    # + NI-DAQ drivers (Windows; Vialux ALP-4.3 API separately)
-smart-spi --self-test                       # check: simulated acquire -> reconstruct, no GUI
+conda create -n spi python=3.11 -y
+conda activate spi
+pip install "napari[all]"
 ```
+
+Then install the plugin from source (editable, so code changes apply without
+reinstalling):
+
+```bash
+git clone https://github.com/obandomarcos/smart-spi-napari.git
+cd smart-spi-napari
+pip install -e .                 # backprojection, ridge, TV
+pip install -e ".[learned]"      # + PyTorch for DPIR, DPS, DDS
+pip install -e ".[hardware]"     # + NI-DAQ drivers (Windows only; Vialux ALP-4.3 API separately)
+pip install -e ".[testing]"      # + pytest, tox, pytest-qt to run the tests
+```
+
+Once the plugin is released on PyPI, `pip install smart-spi-napari` (with the
+same extras) installs it without the source.
+
+Check the install:
+
+```bash
+smart-spi --self-test    # simulated acquire -> reconstruct, no GUI
+smart-spi --simulate     # opens napari with the plugin, no hardware needed
+```
+
+You can also start plain `napari` and open the plugin from the **Plugins** menu.
+
+**WSL:** the napari window needs a display. WSLg (Windows 11) provides one out
+of the box. On older setups, run an X server on Windows. `--self-test` works
+without a display.
 
 ## Simulated reconstruction in five steps
 
@@ -37,7 +67,7 @@ smart-spi --simulate                  # add --noise 0.004 for detector noise,
 | Tab | Do | Notes |
 | --- | --- | --- |
 | **Acquisition** | **Initialize DMD** | Needed before building patterns, also simulated. |
-| **Patterns** | Order **32**, type **Hadamard** → **Build and load patterns** | Order = image side; order² patterns. *Scrambled Hadamard* for undersampling, *Random* for a non-orthogonal set. |
+| **Patterns** | Order **32**, type **Hadamard** → **Build and load patterns** | Order = image side; order² patterns. **Sampling ratio s/N** < 1 projects only s of the N = order² patterns (Hadamard: lowest sequency first; others: first s). *Random* for a non-orthogonal set. |
 | **Measure** | **Measure with parameters**, then **Show simulated target** | Adds `stack` (one value per pattern) and `target (simulated)`. |
 | **Reconstruct** | Pick a method → **Reconstruct image** | Each run adds a numbered layer (`reconstruction (tv)`, `… #2`, …); `stack` stays selected, so just press again. |
 | **Measure** | **Save measurement** | Writes `<layer>.mat`, which **Load measurement…** reads back. |

@@ -18,7 +18,9 @@ import numpy as np
 from PIL import Image
 
 from ..hardware import make_daq, make_dmd, resolve_simulate
-from .patternGeneration import CSpattern
+from .pattern_folder import read_pattern_folder
+from .patternGeneration import CSpattern, sequency_order
+from .user_data import measurement_image
 from .reconstruction import reconstruct
 
 
@@ -56,6 +58,16 @@ class AcquisitionProcessor:
         self.sample_rate = 20000
         self.samples = 150000
         self.number_of_patterns = 256
+        #: Sampling (compression) ratio s/N: the fraction of the N = side**2
+        #: patterns of a set that is projected and measured. Hadamard keeps
+        #: the s lowest-sequency patterns; scrambled Hadamard, random and
+        #: folder sets their first s. Reconstruct with ridge, TV or DPIR.
+        self.sampling_ratio = 1.0
+        #: True when the loaded sequence is +/- pairs: chopper() then returns
+        #: one value per pair, y(2k) - y(2k+1).
+        self.differential = False
+        #: The PatternFolder last loaded with build_sequence(load_from_folder=True).
+        self.loaded_folder = None
         self.starting_pattern = 0
         self.drop_samples = 2
         self.load_patterns = False
@@ -94,6 +106,15 @@ class AcquisitionProcessor:
         self.dps_guidance = 10.0  # DPS step on the residual-norm gradient
         self.diffusion_samples = 4  # DPS/DDS posterior samples averaged
 
+    def sampled_count(self, side):
+        """s = round(sampling_ratio * N) patterns of an N = side**2 set, >= 1."""
+        ratio = float(self.sampling_ratio)
+        if not 0 < ratio <= 1:
+            raise ValueError(
+                f"Sampling ratio s/N must be in (0, 1], got {ratio}."
+            )
+        return max(1, int(round(ratio * side * side)))
+
     @property
     def dmd_connected(self):
         """True once init_dmd() has succeeded."""
@@ -117,6 +138,7 @@ class AcquisitionProcessor:
         self.sequence_type = 'from_matrix'
         self.pattern_size = side
         self.number_of_patterns = matrix.shape[0]
+        self.differential = False
         self.p = CSpattern('from_matrix', ext_M=matrix)
         return self.p
 
@@ -188,19 +210,48 @@ class AcquisitionProcessor:
                 "building or loading a pattern sequence."
             )
 
-        if load_from_folder is True:
+        if load_from_folder:
+            # Any number of frames: a full basis or a subsampled subset of it.
+            # read_pattern_folder separates what is projected (every frame, in
+            # file order) from the reconstruction matrix (one row per value,
+            # +/- pairs combined, at the patterns' native resolution).
+            folder = read_pattern_folder(self.pattern_folder)
+            # s/N is relative to the full set, side**2 values; a folder that is
+            # already subsampled keeps all its frames if it holds fewer.
+            keep = min(self.sampled_count(folder.side), folder.matrix.shape[0])
+            frames_per_value = 2 if folder.differential else 1
+            folder.projected = folder.projected[: keep * frames_per_value]
+            folder.matrix = folder.matrix[:keep]
+            projected = folder.projected.reshape(folder.projected.shape[0], -1)
             self.sequence_type = 'from_matrix'
-            patterns_paths = [os.path.join(self.pattern_folder, f) for f in os.listdir(self.pattern_folder)]
-            patterns = np.stack([np.array(Image.open(f)) for f in patterns_paths])
-            self.number_of_patterns = patterns.shape[0]
-            self.pattern_size = patterns.shape[1]
-
-            patterns = patterns.reshape(patterns.shape[0], np.prod(patterns.shape[1:3]))
-            self.p = CSpattern(self.sequence_type, ext_M=patterns)
-            # self.p.ConvertToPosNeg()
-
-        if load_from_folder is False:
-            self.p = CSpattern(self.sequence_type, int(self.pattern_size))
+            self.differential = folder.differential
+            self.loaded_folder = folder
+            self.number_of_patterns = projected.shape[0]
+            self.pattern_size = folder.side
+            self.p = CSpattern('from_matrix', ext_M=projected)
+            # The simulated detector integrates each projected frame.
+            self.p.projected_matrix = projected.astype(float)
+        else:
+            self.differential = False
+            self.loaded_folder = None
+            side = int(self.pattern_size)
+            self.p = CSpattern(self.sequence_type, side)
+            keep = self.sampled_count(side)
+            if keep < side * side:
+                # Hadamard: the s lowest-sequency patterns. Scrambled
+                # Hadamard and random sets are already in random order, so
+                # their first s rows are an unbiased subset. Frame k is row
+                # k, as the reconstruction and the simulated detector read it.
+                rows = np.asarray(self.p.Mmatrix)
+                if self.sequence_type == 'hadamard':
+                    rows = rows[sequency_order(rows, side)]
+                rows = rows[:keep]
+                self.p.Mmatrix = self.p.Tmatrix = rows
+                self.p.stack = np.ascontiguousarray(
+                    np.reshape(rows.T, (side, side, keep))
+                )
+                self.p.Npatt = keep
+            self.number_of_patterns = self.p.Npatt
 
         # BUTTON
         # self.p.ConvertToPosNeg()
@@ -213,6 +264,10 @@ class AcquisitionProcessor:
         y = int(yc-self.p.stack.shape[1]/2)
         self.p.padToFitDim3([self.dmd1.DMD.nSizeX,self.dmd1.DMD.nSizeY],[x,y])
         self.p.PermuteStack()
+        if load_from_folder:
+            # Reconstruct with the combined, native-resolution rows; the stack
+            # above (every frame, full size) is what goes to the DMD.
+            self.p.Mmatrix = folder.matrix
         print(self.p.stack.max(), self.p.stack.min())
         # In place: at order 64 the stack is 3.2 GB, so `2*stack-1` would hold
         # both the old and the new array at once. Same values, half the peak.
@@ -293,15 +348,18 @@ class AcquisitionProcessor:
 
         meas = np.stack(meas)
 
-        side = int(np.sqrt(meas.shape[0]))
-        if side * side != meas.shape[0]:
-            raise ValueError(
-                f"Chopper found {meas.shape[0]} trigger pulses, which is not a "
-                "square number: the measurement cannot be reshaped into an "
-                "image. Check the trigger channel and the projection timing."
-            )
+        if self.differential:
+            if meas.shape[0] % 2:
+                raise ValueError(
+                    f"Chopper found {meas.shape[0]} trigger pulses, but the "
+                    "loaded sequence is +/- pairs and needs an even number. "
+                    "Check the trigger channel and the projection timing."
+                )
+            meas = meas[0::2] - meas[1::2]
 
-        meas = meas.reshape(side, side)
+        # A full set is shown as a side x side image; a subsampled one (fewer
+        # values than pixels) as a single row. Reconstruction flattens either.
+        meas = measurement_image(meas)
 
         return meas
 

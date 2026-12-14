@@ -89,6 +89,17 @@ class PatternWidget(QWidget):
             layout=basis.content_layout,
             write_function=self.update_selection,
         )
+        self.sampling_ratio = Settings(
+            "Sampling ratio s/N",
+            dtype=float,
+            initial=1.0,
+            vmin=0.001,
+            vmax=1.0,
+            spinbox_decimals=3,
+            spinbox_step=0.05,
+            layout=basis.content_layout,
+            write_function=self.update_selection,
+        )
         self.summary = HintLabel("", viewer=viewer)
         basis.addWidget(self.summary)
 
@@ -171,6 +182,16 @@ class PatternWidget(QWidget):
             self.load_sequence_from_folder
         )
         sequences.addWidget(self.select_patterns_button)
+        sequences.addWidget(
+            HintLabel(
+                "One image per frame, in file-name order. Any number of "
+                "frames: the first s = (s/N) x side^2 are used, or all of "
+                "them if the folder holds fewer (already subsampled). "
+                "Consecutive complementary frames are read as +/- pairs and "
+                "subtracted.",
+                viewer=viewer,
+            )
+        )
 
         self.clear_patterns_button = QPushButton("Clear sequences")
         self.clear_patterns_button.clicked.connect(self.clear_sequences)
@@ -198,8 +219,20 @@ class PatternWidget(QWidget):
         self.sequence_type = sequence_type
 
         size = 2 ** (self.pattern_order.val + 2)
+        self.h.sampling_ratio = self.sampling_ratio.val
+        n = size * size
+        try:
+            s = self.h.sampled_count(size)
+        except ValueError as exc:
+            self.summary.setText(str(exc))
+            return
         self.summary.setText(
-            f"{size}x{size} pixels, {size * size} patterns to project."
+            f"{size}x{size} pixels (N = {n}), s = {s} patterns to project "
+            f"(s/N = {s / n:.3f})."
+            + (" Subsampled: "
+               + ("the s lowest-sequency patterns. "
+                  if self.sequence_type == "hadamard" else "the first s patterns. ")
+               + "Reconstruct with ridge, TV or DPIR." if s < n else "")
         )
 
     # -- actions -----------------------------------------------------------
@@ -214,7 +247,7 @@ class PatternWidget(QWidget):
         self.sequence_type = sequence_type
         self.h.sequence_type = sequence_type
         self.h.pattern_size = 2 ** (self.pattern_order.val + 2)
-        self.h.number_of_patterns = self.h.pattern_size**2
+        self.h.sampling_ratio = self.sampling_ratio.val
 
         try:
             self.h.build_sequence()
@@ -223,7 +256,10 @@ class PatternWidget(QWidget):
             self._report(exc)
             return
 
-        self.list_widget.addItem(self.patterns_type_str)
+        self.list_widget.addItem(
+            f"{self.patterns_type_str}, s/N = {self.h.number_of_patterns}/"
+            f"{self.h.pattern_size**2}"
+        )
         self.list_widget.show()
 
     def set_dmd_pattern_settings(self):
@@ -232,9 +268,9 @@ class PatternWidget(QWidget):
         self.h.x_center = self.xcenter.val
         self.h.y_center = self.ycenter.val
         self.h.pattern_order = self.pattern_order.val
-        self.h.number_of_patterns = 2 ** (self.pattern_order.val + 2) * 2 ** (
-            self.pattern_order.val + 2
-        )
+        # number_of_patterns is left alone: it belongs to the loaded sequence
+        # (set when patterns are built or loaded), and overwriting it with
+        # order**2 would break a subsampled sequence loaded from a folder.
 
     def invert_patterns(self):
         self.h.invert = self.invert_patterns_button.val
@@ -248,6 +284,7 @@ class PatternWidget(QWidget):
 
     def load_sequence_from_folder(self):
         patterns_folder = str(self.folder_chooser.value)
+        self.h.sampling_ratio = self.sampling_ratio.val
 
         self.h.pattern_folder = patterns_folder
         try:
@@ -258,7 +295,16 @@ class PatternWidget(QWidget):
             self._report(exc)
             return
 
-        self.list_widget.addItem(patterns_folder)
+        folder = self.h.loaded_folder
+        if folder is not None:
+            n = folder.side**2
+            label = (
+                f"{folder.describe()}, s/N = {folder.matrix.shape[0]}/{n}"
+                f" = {folder.matrix.shape[0] / n:.3f}"
+            )
+        else:
+            label = patterns_folder
+        self.list_widget.addItem(label)
         self.list_widget.show()
 
     def clear_sequences(self):

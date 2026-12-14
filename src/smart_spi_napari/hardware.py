@@ -514,7 +514,11 @@ class SimulatedDAQ:
         One detector value per pattern: ``M @ phantom``, i.e. what a
         single-pixel detector integrates while pattern k is displayed.
         """
-        matrix = getattr(patterns, "Mmatrix", None)
+        # What is projected, frame by frame. For a folder of +/- pairs this
+        # differs from Mmatrix, which holds the combined reconstruction rows.
+        matrix = getattr(patterns, "projected_matrix", None)
+        if matrix is None:
+            matrix = getattr(patterns, "Mmatrix", None)
         if matrix is None:
             # No sequence built yet -- fall back to a smooth dummy trace so the
             # GUI still shows something instead of raising.

@@ -114,12 +114,24 @@ def test_every_gui_pattern_type_builds_and_acquires(pattern_type):
     assert processor.reconstruct(measurement.flatten()).shape == (ORDER, ORDER)
 
 
-def test_chopper_rejects_a_non_square_pulse_count():
+def test_chopper_returns_a_row_for_a_non_square_pulse_count():
+    """A subsampled sequence: fewer pulses than pixels, not a square number."""
     processor = make_processor()
     trigger = np.array([0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0], dtype=float)
-    signal = np.ones_like(trigger)
-    with pytest.raises(ValueError, match="not a square number"):
-        processor.chopper(signal, trigger, 1)
+    signal = np.arange(trigger.size, dtype=float)
+    measurement = processor.chopper(signal, trigger, 1)
+    assert measurement.shape == (1, 3)
+
+
+def test_chopper_subtracts_pairs_of_a_differential_sequence():
+    processor = make_processor()
+    processor.differential = True
+    trigger = np.array([0, 1, 1, 0] * 4 + [0], dtype=float)
+    signal = np.repeat([0.0, 5.0, 2.0, 1.0], 4)
+    signal = np.append(signal, 0.0)
+    assert np.allclose(processor.chopper(signal, trigger, 0).ravel(), [-5.0, 1.0])
+    with pytest.raises(ValueError, match="even number"):
+        processor.chopper(signal[:-4], trigger[:-4], 0)
 
 
 def test_reconstruct_rejects_a_mismatched_measurement():
@@ -196,3 +208,46 @@ def test_cli_parses_the_mode_flags():
     assert parser.parse_args([]).simulate is None
     assert parser.parse_args(["--simulate"]).simulate is True
     assert parser.parse_args(["--hardware"]).simulate is False
+
+
+def test_sequency_order_starts_at_dc_and_grows():
+    from smart_spi_napari.processors.patternGeneration import (
+        CSpattern,
+        sequency_order,
+    )
+
+    side = 8
+    M = CSpattern("hadamard", side).Mmatrix
+    order = sequency_order(M, side)
+    assert sorted(order) == list(range(side * side))
+    P = np.sign(M[order].astype(float)).reshape(-1, side, side)
+    seq = (P[:, 0, 1:] != P[:, 0, :-1]).sum(1) + (P[:, 1:, 0] != P[:, :-1, 0]).sum(1)
+    assert seq[0] == 0 and (np.diff(seq) >= 0).all()
+
+
+@pytest.mark.parametrize("pattern_type", ["hadamard", "scrambledh", "bernoulli"])
+@pytest.mark.parametrize("ratio", [0.25, 0.5])
+def test_sampling_ratio_projects_s_patterns(pattern_type, ratio):
+    processor = make_processor()
+    processor.sequence_type = pattern_type
+    processor.sampling_ratio = ratio
+    processor.init_dmd()
+    processor.build_sequence()
+    processor.load_current_sequence()
+    processor.set_sequence()
+
+    s = int(round(ratio * ORDER**2))
+    assert processor.number_of_patterns == s
+    assert processor.p.Mmatrix.shape == (s, ORDER**2)
+    raw = processor.acquire()
+    measurement = processor.chopper(raw[1, :], raw[0, :], processor.drop_samples)
+    assert measurement.size == s
+    image = processor.reconstruct(measurement, method="ridge")
+    assert image.shape == (ORDER, ORDER)
+
+
+def test_sampling_ratio_out_of_range_is_rejected():
+    processor = make_processor()
+    processor.sampling_ratio = 0.0
+    with pytest.raises(ValueError, match="s/N"):
+        processor.sampled_count(ORDER)
