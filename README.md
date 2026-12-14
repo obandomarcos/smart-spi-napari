@@ -1,9 +1,9 @@
 # smart-spi-napari
 
-[![License MIT](https://img.shields.io/pypi/l/smart-spi-napari.svg?color=green)](https://github.com/obandomarcos/smart-spi-napari/raw/main/LICENSE)
-[![PyPI](https://img.shields.io/pypi/v/smart-spi-napari.svg?color=green)](https://pypi.org/project/smart-spi-napari)
-[![Python Version](https://img.shields.io/pypi/pyversions/smart-spi-napari.svg?color=green)](https://python.org)
-[![tests](https://github.com/obandomarcos/smart-spi-napari/workflows/tests/badge.svg)](https://github.com/obandomarcos/smart-spi-napari/actions)
+[![License: MIT](https://img.shields.io/github/license/obandomarcos/smart-spi-napari?color=green)](https://github.com/obandomarcos/smart-spi-napari/blob/main/LICENSE)
+[![TestPyPI](https://img.shields.io/pypi/v/smart-spi-napari?pypiBaseUrl=https%3A%2F%2Ftest.pypi.org&label=TestPyPI&color=green)](https://test.pypi.org/project/smart-spi-napari/)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fobandomarcos%2Fsmart-spi-napari%2Fmain%2Fpyproject.toml&color=green)](https://github.com/obandomarcos/smart-spi-napari/blob/main/pyproject.toml)
+[![tests](https://github.com/obandomarcos/smart-spi-napari/actions/workflows/test_and_deploy.yml/badge.svg)](https://github.com/obandomarcos/smart-spi-napari/actions/workflows/test_and_deploy.yml)
 [![napari hub](https://img.shields.io/endpoint?url=https://api.napari-hub.org/shields/smart-spi-napari)](https://napari-hub.org/plugins/smart-spi-napari)
 
 **Single-pixel imaging in napari.** Project patterns with a DMD, record one
@@ -11,36 +11,34 @@ detector channel, reconstruct the image — classically or with learned priors.
 Runs fully simulated without a microscope, and reconstructs measurements
 recorded elsewhere.
 
-<!-- Images use relative paths and markdown syntax on purpose: raw <img> tags with
-relative src break in a private repo. If the repo goes public on the napari hub,
-switch to absolute raw.githubusercontent.com URLs. Figures are generated with
-python docs/make_figures.py -->
+<!-- Images use absolute raw.githubusercontent.com URLs so they also render on
+PyPI and the napari hub, which cannot resolve paths relative to the repo.
+Figures are generated with python docs/make_figures.py -->
 
 ## Install
 
-napari is not a dependency of the plugin, so install it first, preferably in a
-fresh environment:
+In a fresh environment:
 
 ```bash
 conda create -n spi python=3.11 -y
 conda activate spi
-pip install "napari[all]"
+pip install "smart-spi-napari[all]"         # plugin + napari with a Qt backend
 ```
 
-Then install the plugin from source (editable, so code changes apply without
-reinstalling):
+`[all]` installs napari; drop it if napari is already installed. Other extras:
+
+```bash
+pip install "smart-spi-napari[learned]"     # + PyTorch for DPIR, DPS, DDS (weights: see Methods)
+pip install "smart-spi-napari[hardware]"    # + NI-DAQ drivers (Windows only; Vialux ALP-4.3 API separately)
+```
+
+From source (editable, for development):
 
 ```bash
 git clone https://github.com/obandomarcos/smart-spi-napari.git
 cd smart-spi-napari
-pip install -e .                 # backprojection, ridge, TV
-pip install -e ".[learned]"      # + PyTorch for DPIR, DPS, DDS
-pip install -e ".[hardware]"     # + NI-DAQ drivers (Windows only; Vialux ALP-4.3 API separately)
-pip install -e ".[testing]"      # + pytest, tox, pytest-qt to run the tests
+pip install -e ".[all,testing]"
 ```
-
-Once the plugin is released on PyPI, `pip install smart-spi-napari` (with the
-same extras) installs it without the source.
 
 Check the install:
 
@@ -122,16 +120,30 @@ image = reconstruct(M, y, (side, side), method="tv", weight=0.02)
 | **DPS** | Diffusion posterior sampling. | prior; guidance (10): raise if it ignores the data, lower if it overshoots; samples (4) |
 | **DDS** | Diffusion sampling exactly consistent with the data. | prior; samples (4) |
 
-![Reconstruction methods compared, with and without detector noise](docs/images/methods.png)
+![Reconstruction methods compared, with and without detector noise](https://raw.githubusercontent.com/obandomarcos/smart-spi-napari/main/docs/images/methods.png)
 
-**Learned priors.** DPIR/DPS/DDS need PyTorch and weights in
-`smart_spi_napari/weights/`:
+**Learned priors.** DPIR/DPS/DDS need PyTorch (`[learned]`) and pretrained
+weights. The weights are **not included in the pip package** (over 1 GB):
+download them from Zenodo ([doi:10.5281/zenodo.25186176](https://zenodo.org/records/25186176)). Then place
+them in the installed package's `smart_spi_napari/weights/` folder, or point the
+environment variables at the files:
 
 | Prior | File | Override |
 | --- | --- | --- |
-| DRUNet (DPIR) | `drunet_gray.pth` | `SMARTSPI_DRUNET_PATH` |
-| MNIST, 32×32 (DPS/DDS) | `mnist_diffusion_size32_steps200.pt` | `SMARTSPI_DIFFUSION_PATH` |
-| PCam, 128×128 (DPS/DDS) | `pcam_diffusion_128.pt` | `SMARTSPI_DIFFUSION_PATH` |
+| DRUNet (DPIR) | [`drunet_gray.pth`](https://zenodo.org/records/25186176/files/drunet_gray.pth?download=1) (131 MB) | `SMARTSPI_DRUNET_PATH` |
+| MNIST, 32×32 (DPS/DDS) | [`mnist_diffusion_size32_steps200.pt`](https://zenodo.org/records/25186176/files/mnist_diffusion_size32_steps200.pt?download=1) (6 MB) | `SMARTSPI_DIFFUSION_PATH` |
+| PCam, 128×128 (DPS/DDS) | [`pcam_diffusion_128.pt`](https://zenodo.org/records/25186176/files/pcam_diffusion_128.pt?download=1) (1.1 GB) | `SMARTSPI_DIFFUSION_PATH` |
+
+For example, into the installed package:
+
+```bash
+W=$(python -c "import smart_spi_napari, pathlib; p = pathlib.Path(smart_spi_napari.__file__).parent / 'weights'; p.mkdir(exist_ok=True); print(p)")
+wget "https://zenodo.org/records/25186176/files/drunet_gray.pth?download=1" -O "$W/drunet_gray.pth"
+wget "https://zenodo.org/records/25186176/files/mnist_diffusion_size32_steps200.pt?download=1" -O "$W/mnist_diffusion_size32_steps200.pt"
+```
+
+DRUNet is the denoiser of [DPIR](https://github.com/cszn/DPIR). The Zenodo
+record also holds experimental SPI measurements (`.mat`) and an example notebook.
 
 The prior need not match the image size — the diffusion estimate is resampled to
 the reconstruction grid (*Auto* picks the nearest resolution). A prior only helps
@@ -163,7 +175,7 @@ needs ~12 GB of RAM.
 | --- | --- |
 | `Measurement has N points but the pattern matrix has M rows` | Select the measurement layer; build or load its matching pattern set. |
 | Scrambled image from your own data | Check the [ordering rules](#your-own-measurements). |
-| `… requires … weights` | Put the weights in `smart_spi_napari/weights/` or set the env variable. |
+| `… requires … weights` | Download them from [Zenodo](https://zenodo.org/records/25186176) into `smart_spi_napari/weights/`, or set the env variable. |
 | `PytorchStreamReader failed … central directory` | Truncated checkpoint (interrupted copy); copy it again. |
 | `.mat` won't load (v7.3) | Re-save in MATLAB with `save(..., '-v7')`. |
 | napari aborts at start on Linux/WSL (`'NoneType' object has no attribute 'decode'`) | Launch with `smart-spi` (auto-applies `--safe-gl`), not from the Plugins menu. |

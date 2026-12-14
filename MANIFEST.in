@@ -3,3 +3,11 @@ include README.md
 
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
+
+# Not shipped: pretrained weights (1.2 GB, over PyPI's file limit), the pattern
+# image folders (~600 MB), research scripts, and Windows download markers.
+prune src/smart_spi_napari/weights
+prune src/smart_spi_napari/patterns
+prune src/smart_spi_napari/tests
+global-exclude *:Zone.Identifier
+exclude src/smart_spi_napari/stack
