@@ -67,7 +67,7 @@ smart-spi --simulate                  # add --noise 0.004 for detector noise,
 | Tab | Do | Notes |
 | --- | --- | --- |
 | **Acquisition** | **Initialize DMD** | Needed before building patterns, also simulated. |
-| **Patterns** | Order **32**, type **Hadamard** → **Build and load patterns** | Order = image side; order² patterns. **Sampling ratio s/N** < 1 projects only s of the N = order² patterns (Hadamard: lowest sequency first; others: first s). *Random* for a non-orthogonal set. |
+| **Patterns** | Order **32**, type **Hadamard** → **Build and load patterns** | Order = image side; order² patterns. **Sampling ratio s/N** < 1 projects only s of the N = order² patterns (Hadamard: lowest sequency first; others: first s); reconstruct with ridge, TV, DPIR, DPS or DDS. *Random* for a non-orthogonal set. |
 | **Measure** | **Measure with parameters**, then **Show simulated target** | Adds `stack` (one value per pattern) and `target (simulated)`. |
 | **Reconstruct** | Pick a method → **Reconstruct image** | Each run adds a numbered layer (`reconstruction (tv)`, `… #2`, …); `stack` stays selected, so just press again. |
 | **Measure** | **Save measurement** | Writes `<layer>.mat`, which **Load measurement…** reads back. |
@@ -97,7 +97,7 @@ Formats: `.mat` (v5/v7), `.npy`, `.npz`, `.csv`, `.txt`; images also `.png`,
   numpy, `reshape(p.', 1, [])` in MATLAB. Or save the `(n, side, side)` stack.
 - Values as projected: `0/1`, or `±1` for differential (pos − neg) signals.
 - Detector units don't matter. Fewer patterns than `side²` is fine; then use
-  ridge, TV or DPIR rather than backprojection.
+  ridge, TV, DPIR, DPS or DDS rather than backprojection.
 
 From Python:
 

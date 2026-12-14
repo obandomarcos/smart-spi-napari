@@ -61,7 +61,7 @@ class AcquisitionProcessor:
         #: Sampling (compression) ratio s/N: the fraction of the N = side**2
         #: patterns of a set that is projected and measured. Hadamard keeps
         #: the s lowest-sequency patterns; scrambled Hadamard, random and
-        #: folder sets their first s. Reconstruct with ridge, TV or DPIR.
+        #: folder sets their first s. Reconstruct with ridge, TV, DPIR, DPS or DDS.
         self.sampling_ratio = 1.0
         #: True when the loaded sequence is +/- pairs: chopper() then returns
         #: one value per pair, y(2k) - y(2k+1).

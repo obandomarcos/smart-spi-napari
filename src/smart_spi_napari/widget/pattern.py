@@ -232,7 +232,7 @@ class PatternWidget(QWidget):
             + (" Subsampled: "
                + ("the s lowest-sequency patterns. "
                   if self.sequence_type == "hadamard" else "the first s patterns. ")
-               + "Reconstruct with ridge, TV or DPIR." if s < n else "")
+               + "Reconstruct with ridge, TV, DPIR, DPS or DDS." if s < n else "")
         )
 
     # -- actions -----------------------------------------------------------

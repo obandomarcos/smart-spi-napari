@@ -271,7 +271,7 @@ class MeasurementWidget(QWidget):
             f"patterns of {side}x{side} pixels"
             + (
                 f" (subsampled, s/N = {matrix.shape[0]}/{side**2} = "
-                f"{matrix.shape[0] / side**2:.3f}; use ridge, TV or DPIR)."
+                f"{matrix.shape[0] / side**2:.3f}; use ridge, TV, DPIR, DPS or DDS)."
                 if matrix.shape[0] < side * side else "."
             )
         )

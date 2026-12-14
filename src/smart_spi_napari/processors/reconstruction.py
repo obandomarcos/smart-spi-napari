@@ -220,7 +220,7 @@ def backprojection(matrix, measurement, shape, **_):
     undoes the pattern correlations (minimum-norm solution when undersampled).
     Exact for a full-rank design and noise-free data, which is why it is the
     default. It applies no regularisation, so on ill-conditioned pattern sets
-    it amplifies noise -- use ridge, TV or DPIR there.
+    it amplifies noise -- use ridge, TV, DPIR, DPS or DDS there.
     """
     return _pinv_solve(matrix, measurement).reshape(shape)
 
