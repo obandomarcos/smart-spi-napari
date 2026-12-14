@@ -612,9 +612,15 @@ def dds(
     """
     Decomposed Diffusion Sampling (DDNM-style).
 
-    At each step:
-    1. Project x_0 estimate onto measurement-consistent subspace
-    2. Use diffusion model for null-space component
+    When the reconstruction grid is larger than the diffusion model resolution,
+    the Tweedie estimate follows:
+        x_0_hat = U( (D(x_t) - sqrt(1-alpha_t) * eps(D(x_t), t)) / sqrt(alpha_t) )
+
+    where D() downsamples to the diffusion model resolution and U() upsamples
+    back to the reconstruction grid. The projection onto the measurement
+    subspace is performed at full resolution.
+
+    When resolutions match, the standard approach is used.
 
     Parameters
     ----------
@@ -643,9 +649,12 @@ def dds(
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     model = _load_diffusion(prior, shape, 'DDS', device)
-    image_size = model.image_size  # diffusion grid
-    target = tuple(shape)          # reconstruction grid
+    diff_size = model.image_size  # diffusion grid (e.g., 32 for MNIST)
+    target = tuple(shape)          # reconstruction grid (e.g., 128)
     m = matrix.shape[0]
+
+    # Check if reconstruction is larger than diffusion model resolution
+    needs_updown = max(target) > diff_size
 
     # Unit-range problem: A has unit norm, image u in [0, 1]. For Hadamard
     # the normalised rows are orthonormal, so the projection is exact.
@@ -691,56 +700,104 @@ def dds(
     num_steps = min(num_steps, model.num_timesteps)
     num_steps = max(num_steps, 1)
 
-    # Initialize n_samples from noise
-    x_t = torch.randn(n_samples, 1, image_size, image_size, device=device)
-
     # Step size for subsampled diffusion
     step_size = max(1, model.num_timesteps // num_steps)
     timesteps = list(range(model.num_timesteps - 1, -1, -step_size))
     if timesteps[-1] != 0:
         timesteps.append(0)
 
+    # Initialize x_t: at full resolution if upsampling needed, else at diffusion resolution
+    if needs_updown:
+        x_t = torch.randn(n_samples, 1, *target, device=device)
+    else:
+        x_t = torch.randn(n_samples, 1, diff_size, diff_size, device=device)
+
+    # Store final projection at full resolution
+    x_0_proj = None
+
     for t in timesteps:
         t_tensor = torch.tensor([t], device=device)
 
-        # Predict noise for all samples
-        with torch.no_grad():
-            t_batch = t_tensor.float().expand(n_samples)
-            eps = model.model(x_t, t_batch)
-
-        # Estimate x_0
         sqrt_alpha = model.sqrt_alphas_cumprod[t]
         sqrt_one_minus_alpha = model.sqrt_one_minus_alphas_cumprod[t]
-        x_0_pred = (x_t - sqrt_one_minus_alpha * eps) / sqrt_alpha
-        x_0_pred = x_0_pred.clamp(-1, 1)
 
-        # Tweedie estimate on the reconstruction grid, in [0, 1]
-        x_0_img = (_resample(x_0_pred, target) + 1) / 2
+        if needs_updown:
+            # === Hybrid approach: x_0_hat = U( (D(x_t) - sqrt(1-alpha) * eps(D(x_t))) / sqrt(alpha) )
+            # 1. D(x_t): Downsample x_t to diffusion resolution
+            x_t_down = _resample(x_t, (diff_size, diff_size))
 
-        # Project each sample onto measurement-consistent subspace
-        x_0_proj = torch.empty_like(x_0_img)
-        for s in range(n_samples):
-            x_0_flat = x_0_img[s].flatten()
-            x_0_proj[s] = project_to_measurement(x_0_flat, y).reshape(x_0_img.shape[1:])
-        x_0_proj = x_0_proj.clamp(0, 1)
+            # 2. Predict noise at diffusion resolution
+            with torch.no_grad():
+                t_batch = t_tensor.float().expand(n_samples)
+                eps = model.model(x_t_down, t_batch)
 
-        # Lift only the correction back to the diffusion grid ([0,1] -> [-1,1]
-        # doubles it). With matching grids this is exactly 2 * x_0_proj - 1.
-        correction = _resample(x_0_proj - x_0_img, (image_size, image_size))
-        x_0_corrected = (x_0_pred + 2 * correction).clamp(-1, 1)
+            # 3. Tweedie estimate at diffusion resolution
+            x_0_pred_down = (x_t_down - sqrt_one_minus_alpha * eps) / sqrt_alpha
+            x_0_pred_down = x_0_pred_down.clamp(-1, 1)
 
-        # Re-noise to x_{t-1}
-        if t > 0:
-            t_prev = max(0, t - step_size)
-            sqrt_alpha_prev = model.sqrt_alphas_cumprod[t_prev]
-            sqrt_one_minus_alpha_prev = model.sqrt_one_minus_alphas_cumprod[t_prev]
+            # 4. U(): Upsample Tweedie estimate to full reconstruction resolution
+            x_0_pred = _resample(x_0_pred_down, target)
 
-            noise = torch.randn_like(x_t)
-            x_t = sqrt_alpha_prev * x_0_corrected + sqrt_one_minus_alpha_prev * noise
+            # Convert to [0, 1] for projection
+            x_0_img = (x_0_pred + 1) / 2
+
+            # Project each sample onto measurement-consistent subspace at full resolution
+            x_0_proj = torch.empty_like(x_0_img)
+            for s in range(n_samples):
+                x_0_flat = x_0_img[s].flatten()
+                x_0_proj[s] = project_to_measurement(x_0_flat, y).reshape(x_0_img.shape[1:])
+            x_0_proj = x_0_proj.clamp(0, 1)
+
+            # Convert projected result back to [-1, 1] for DDIM update
+            x_0_corrected = 2 * x_0_proj - 1
+
+            # Re-noise to x_{t-1} at full resolution
+            if t > 0:
+                t_prev = max(0, t - step_size)
+                sqrt_alpha_prev = model.sqrt_alphas_cumprod[t_prev]
+                sqrt_one_minus_alpha_prev = model.sqrt_one_minus_alphas_cumprod[t_prev]
+
+                noise = torch.randn_like(x_t)
+                x_t = sqrt_alpha_prev * x_0_corrected + sqrt_one_minus_alpha_prev * noise
+            else:
+                x_t = x_0_corrected
         else:
-            x_t = x_0_corrected
+            # === Standard approach: diffusion at native resolution
+            # Predict noise for all samples
+            with torch.no_grad():
+                t_batch = t_tensor.float().expand(n_samples)
+                eps = model.model(x_t, t_batch)
 
-    # Last projection is already measurement-consistent on the target grid
+            # Estimate x_0
+            x_0_pred = (x_t - sqrt_one_minus_alpha * eps) / sqrt_alpha
+            x_0_pred = x_0_pred.clamp(-1, 1)
+
+            # Tweedie estimate on the reconstruction grid, in [0, 1]
+            x_0_img = (_resample(x_0_pred, target) + 1) / 2
+
+            # Project each sample onto measurement-consistent subspace
+            x_0_proj = torch.empty_like(x_0_img)
+            for s in range(n_samples):
+                x_0_flat = x_0_img[s].flatten()
+                x_0_proj[s] = project_to_measurement(x_0_flat, y).reshape(x_0_img.shape[1:])
+            x_0_proj = x_0_proj.clamp(0, 1)
+
+            # Lift only the correction back to the diffusion grid
+            correction = _resample(x_0_proj - x_0_img, (diff_size, diff_size))
+            x_0_corrected = (x_0_pred + 2 * correction).clamp(-1, 1)
+
+            # Re-noise to x_{t-1}
+            if t > 0:
+                t_prev = max(0, t - step_size)
+                sqrt_alpha_prev = model.sqrt_alphas_cumprod[t_prev]
+                sqrt_one_minus_alpha_prev = model.sqrt_one_minus_alphas_cumprod[t_prev]
+
+                noise = torch.randn_like(x_t)
+                x_t = sqrt_alpha_prev * x_0_corrected + sqrt_one_minus_alpha_prev * noise
+            else:
+                x_t = x_0_corrected
+
+    # Final result: measurement-consistent, at full resolution
     x_out = lo + span * x_0_proj.squeeze(1).mean(dim=0)
 
     return x_out.cpu().numpy().reshape(shape)
