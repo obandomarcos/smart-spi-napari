@@ -1,4 +1,4 @@
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 # The reader/writer/widget modules pull in magicgui, qtpy and scikit-image.
 # They are resolved lazily (PEP 562) so that importing the package -- for the
