@@ -218,18 +218,22 @@ def dps_reconstruction_multires(
     model_size: int = 128,
     guidance_scale: float = 1.0,
     num_steps: int = 200,
-    n_samples: int = 10,
+    n_samples: int = 1,
     show_progress: bool = True,
     cg_iters: int = 50,
+    eta: float = 0.0,
 ) -> torch.Tensor:
     """
-    DPS reconstruction with multi-resolution support.
+    DPS reconstruction with proper multi-resolution Tweedie estimate.
 
-    Strategy:
-    1. Build measurement matrix at model resolution with sequency ordering
-    2. Run DPS at model resolution (good guidance, high quality)
-    3. Downsample result to target resolution
-    4. Project onto measurement-consistent subspace using CG (preserves structure, fixes brightness)
+    Implements:
+        x̂₀(x_t) = U( (D(x_t) - √(1-ᾱ_t) ε_θ(D(x_t), t)) / √ᾱ_t )
+
+    Where:
+        D() = downsample to model resolution
+        U() = upsample to target resolution
+        ε_θ operates at model resolution
+        Measurement gradient computed at target resolution
 
     Args:
         y: (m,) measurements at target_size resolution
@@ -241,141 +245,150 @@ def dps_reconstruction_multires(
         num_steps: Number of diffusion steps
         n_samples: Number of posterior samples
         show_progress: Show progress bar
-        cg_iters: CG iterations for final projection
+        cg_iters: CG iterations for projection
+        eta: DDIM stochasticity (0=deterministic)
     """
-    from scipy.linalg import hadamard
-
     device = y.device
-    m = len(y)
+    model = diffusion_model
+    n_target = target_size * target_size
 
-    # Ensure float32 for all inputs
+    # Ensure float32
     y = y.float()
     H = H.float()
 
-    # Clamp num_steps to valid range
-    num_steps = min(num_steps, diffusion_model.num_timesteps)
+    # Clamp num_steps
+    num_steps = min(num_steps, model.num_timesteps)
     num_steps = max(num_steps, 1)
+
+    def upsample(x, size):
+        """Upsample image to target size."""
+        if x.dim() == 2:
+            x = x.unsqueeze(0).unsqueeze(0)
+        elif x.dim() == 3:
+            x = x.unsqueeze(0)
+        return F.interpolate(x, size=(size, size), mode='bilinear', align_corners=False)
 
     def downsample(x, size):
         """Downsample image to target size."""
         if x.dim() == 2:
             x = x.unsqueeze(0).unsqueeze(0)
-        return F.interpolate(x, size=(size, size), mode='bilinear', align_corners=False).squeeze()
+        elif x.dim() == 3:
+            x = x.unsqueeze(0)
+        return F.interpolate(x, size=(size, size), mode='bilinear', align_corners=False)
 
-    def project_to_measurement(x_flat, y_target, H_mat, num_iters=50):
-        """Project x to satisfy Hx = y using CG (range-space correction)."""
-        residual = y_target - H_mat @ x_flat
+    # Create timestep schedule
+    if num_steps >= model.num_timesteps:
+        timesteps = list(range(model.num_timesteps - 1, -1, -1))
+    else:
+        timesteps = np.linspace(model.num_timesteps - 1, 0, num_steps, dtype=int).tolist()
+        if timesteps[-1] != 0:
+            timesteps.append(0)
 
-        # Solve H H^T z = residual for z, then x_corrected = x + H^T z
-        def matvec(z):
-            return H_mat @ (H_mat.T @ z)
+    # Initialize x_t at TARGET resolution (where measurements live)
+    x_t = torch.randn(n_samples, 1, target_size, target_size, device=device)
 
-        z = torch.zeros(len(y_target), device=x_flat.device)
-        r = residual - matvec(z)
-        p = r.clone()
-        rsold = (r * r).sum()
+    iterator = tqdm(timesteps, desc="DPS (multires)") if show_progress else timesteps
 
-        for _ in range(num_iters):
-            Ap = matvec(p)
-            alpha = rsold / ((p * Ap).sum() + 1e-10)
-            z = z + alpha * p
-            r = r - alpha * Ap
-            rsnew = (r * r).sum()
-            if torch.sqrt(rsnew) < 1e-8:
-                break
-            p = r + (rsnew / rsold) * p
-            rsold = rsnew
+    for i, t in enumerate(iterator):
+        t_tensor = torch.tensor([t], device=device).float()
+        t_prev = timesteps[i + 1] if i + 1 < len(timesteps) else 0
 
-        return x_flat + H_mat.T @ z
+        # Linear decay guidance
+        progress = i / max(len(timesteps) - 1, 1)
+        current_guidance = guidance_scale * (1.0 - 0.8 * progress)
 
-    # Build measurement matrix at MODEL resolution with sequency ordering
-    N_model = model_size * model_size
-    N_target = target_size * target_size
-    compression_ratio = m / N_target
+        # Enable gradients for x_t at TARGET resolution
+        x_t = x_t.detach().requires_grad_(True)
 
-    H_full = hadamard(N_model).astype(np.float32)
-    # Each row of H_full is a flattened 2D spatial pattern.
-    image_size_model = int(np.sqrt(N_model))
+        # === Multi-resolution Tweedie: x̂₀ = U((D(x_t) - √(1-ᾱ)ε_θ(D(x_t))) / √ᾱ) ===
 
-    patterns = (H_full > 0).reshape(
-        H_full.shape[0], image_size_model, image_size_model
-    )
+        # D(x_t): Downsample to model resolution
+        x_t_model = downsample(x_t, model_size)  # (n_samples, 1, model_size, model_size)
 
-    # Horizontal and vertical sequencies of each separable Walsh pattern.
-    sx = np.count_nonzero(
-        patterns[:, 0, 1:] != patterns[:, 0, :-1], axis=1
-    )
-    sy = np.count_nonzero(
-        patterns[:, 1:, 0] != patterns[:, :-1, 0], axis=1
-    )
+        # ε_θ(D(x_t), t): Run denoiser at model resolution
+        t_batch = t_tensor.expand(n_samples)
+        eps = model.model(x_t_model, t_batch)
 
-    # 2D lookup: sequency_order[sy, sx] = row index in H_full.
-    sequency_order = np.empty(
-        (image_size_model, image_size_model), dtype=np.int64
-    )
-    sequency_order[sy, sx] = np.arange(H_full.shape[0])
+        # Tweedie at model resolution
+        sqrt_alpha_t = model.sqrt_alphas_cumprod[t]
+        sqrt_one_minus_alpha_t = model.sqrt_one_minus_alphas_cumprod[t]
+        x_0_model = (x_t_model - sqrt_one_minus_alpha_t * eps) / sqrt_alpha_t
 
-    # Select a square in the 2D sequency plane.
-    m_model = max(1, min(int(compression_ratio * N_model), N_model))
-    k = int(np.sqrt(m_model))
+        # U(...): Upsample Tweedie to target resolution
+        x_0_target = upsample(x_0_model, target_size)  # (n_samples, 1, target_size, target_size)
 
-    # Square selection in the 2D sequency plane.
-    indices_model_2d = sequency_order[:k, :k]
-    indices_model = indices_model_2d.ravel()
+        # Convert to [0, 1] for measurement
+        x_0_01 = (x_0_target.squeeze(1) + 1) / 2  # (n_samples, target_size, target_size)
 
-    m_model = indices_model.size
+        # Compute measurement loss at TARGET resolution
+        total_loss = 0
+        for s in range(n_samples):
+            x_0_flat = x_0_01[s].flatten()
+            residual = y - H @ x_0_flat
+            total_loss = total_loss + 0.5 * (residual ** 2).sum()
 
-    # Build measurement matrix using square-selected indices
-    H_model = (H_full[indices_model] / np.sqrt(N_model)).astype(np.float32)
-    H_model_torch = torch.from_numpy(H_model).to(device)
-    
-    # Get initial estimate via backprojection at target resolution, then upsample
-    x_init_target = (H.T @ y).reshape(target_size, target_size)
-    x_init_target = (x_init_target - x_init_target.min()) / (x_init_target.max() - x_init_target.min() + 1e-8)
+        # Gradient w.r.t. x_t at target resolution
+        grad = torch.autograd.grad(total_loss, x_t)[0]
 
-    # Upsample to model resolution
-    x_init_model = F.interpolate(
-        x_init_target.unsqueeze(0).unsqueeze(0),
-        size=(model_size, model_size),
-        mode='bilinear',
-        align_corners=False
-    ).squeeze()
+        # Detach for sampling
+        x_t = x_t.detach()
 
-    # Simulate measurements at model resolution
-    y_model = H_model_torch @ x_init_model.flatten()
+        # Gradient clipping
+        grad_norm = grad.norm()
+        if grad_norm > 1.0:
+            grad = grad / grad_norm
 
-    # Run DPS at model resolution using same settings as compare_real_spi.py
-    # H_model is already orthonormal (H/sqrt(N)), so pass directly
-    # (compare_real_spi.py converts H/N to H/sqrt(N), we already have H/sqrt(N))
-    recon_model = dps_reconstruction_batched(
-        y_model, H_model_torch, diffusion_model,
-        image_size=model_size,
-        guidance_scale=guidance_scale,
-        num_steps=num_steps,
-        grad_clip=0.0,
-        cg_iters=100,
-        cg_lambda=0.001,
-        guidance_schedule='sqrt',
-        timestep_schedule='linear',
-        eta=0.1,
-        n_samples=n_samples,
-        show_progress=show_progress
-    )
+        # NaN check
+        if torch.isnan(grad).any():
+            grad = torch.zeros_like(grad)
 
-    # Downsample to target resolution
-    x_target = downsample(recon_model, target_size)
+        # DDIM step at target resolution
+        # Need to recompute x_0_target without gradients
+        with torch.no_grad():
+            x_t_model_ng = downsample(x_t, model_size)
+            eps_ng = model.model(x_t_model_ng, t_batch)
+            x_0_model_ng = (x_t_model_ng - sqrt_one_minus_alpha_t * eps_ng) / sqrt_alpha_t
+            x_0_model_ng = x_0_model_ng.clamp(-1, 1)
+            x_0_target_ng = upsample(x_0_model_ng, target_size)
 
-    # Project onto measurement-consistent subspace using original measurements
-    # This fixes brightness while preserving DPS structure
-    x_target_flat = x_target.flatten()
-    x_target_flat = project_to_measurement(x_target_flat, y, H, num_iters=cg_iters)
-    x_target = x_target_flat.reshape(target_size, target_size)
+            if t_prev > 0:
+                alpha_prev = model.alphas_cumprod[t_prev]
+                alpha_t = model.alphas_cumprod[t]
+                sqrt_alpha_prev = torch.sqrt(alpha_prev)
 
-    # Normalize to [0, 1]
-    x_target = x_target - x_target.min()
-    x_target = x_target / (x_target.max() + 1e-8)
+                # DDIM sigma
+                sigma_t = eta * torch.sqrt((1 - alpha_prev) / (1 - alpha_t)) * torch.sqrt(1 - alpha_t / alpha_prev)
 
-    return x_target.clamp(0, 1)
+                # Upsample eps to target resolution for direction
+                eps_target = upsample(eps_ng, target_size)
+                pred_dir = torch.sqrt(1 - alpha_prev - sigma_t**2) * eps_target
+
+                # DDIM mean
+                x_t = sqrt_alpha_prev * x_0_target_ng + pred_dir
+
+                # Apply guidance AFTER DDIM mean
+                x_t = x_t - current_guidance * grad
+
+                if eta > 0:
+                    x_t = x_t + sigma_t * torch.randn_like(x_t)
+            else:
+                x_t = x_0_target_ng - current_guidance * grad
+
+        # NaN check
+        if torch.isnan(x_t).any():
+            x_t = x_0_target_ng
+
+    # Final result
+    x_out = (x_t.squeeze(1) + 1) / 2
+    x_out = x_out.clamp(0, 1)
+
+    # Return mean if multiple samples
+    if n_samples > 1:
+        x_out = x_out.mean(dim=0)
+    else:
+        x_out = x_out.squeeze(0)
+
+    return x_out
 
 
 def compute_psnr(recon: np.ndarray, gt: np.ndarray) -> float:
@@ -432,7 +445,7 @@ def run_usaf_comparison(
     if Path(pcam_model_path).exists():
         print(f"Loading PCam diffusion model from {pcam_model_path}...")
         try:
-            from ..processors.diffusion_pcam import DiffusionModelPCam
+            from .diffusion import DiffusionModelPCam
             pcam_model = DiffusionModelPCam.from_checkpoint(pcam_model_path, device=device)
             pcam_model.eval()
             print(f"  Loaded PCam model (128x128, {pcam_model.num_timesteps} timesteps)")
