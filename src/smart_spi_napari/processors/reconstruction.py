@@ -96,7 +96,8 @@ def _diffusion_path(prior, shape, method):
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"{method} requires diffusion model weights; not found at {path}. "
-            "Set SMARTSPI_DIFFUSION_PATH to your diffusion model checkpoint."
+            "Download it from https://zenodo.org/records/25186176 into that folder, or set "
+            "SMARTSPI_DIFFUSION_PATH to your diffusion model checkpoint."
         )
     return path
 
@@ -220,7 +221,7 @@ def backprojection(matrix, measurement, shape, **_):
     undoes the pattern correlations (minimum-norm solution when undersampled).
     Exact for a full-rank design and noise-free data, which is why it is the
     default. It applies no regularisation, so on ill-conditioned pattern sets
-    it amplifies noise -- use ridge, TV or DPIR there.
+    it amplifies noise -- use ridge, TV, DPIR, DPS or DDS there.
     """
     return _pinv_solve(matrix, measurement).reshape(shape)
 
@@ -392,7 +393,8 @@ def dpir(
         if not os.path.exists(drunet_path):
             raise FileNotFoundError(
                 f"DPIR requires DRUNet weights; not found at {drunet_path}. "
-                "Set SMARTSPI_DRUNET_PATH to the path of drunet_gray.pth"
+                "Download drunet_gray.pth from https://zenodo.org/records/25186176 into that folder, or "
+                "set SMARTSPI_DRUNET_PATH to its path."
             )
 
         _drunet_model = UNetRes(

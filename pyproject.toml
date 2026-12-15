@@ -5,8 +5,14 @@ description = "Single-pixel imaging: DMD pattern projection, acquisition and rec
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [
-  {name = "Marcos Obando"},
-  {email = "obandomarcos96@gmail.com"},
+  {name = "Marcos Antonio Obando"},
+  {name = "Samuel I. Zapata-Valencia"},
+  {name = "Heberley Tobón-Maya"},
+  {name = "Alexander Skorikov"},
+  {name = "Ezgi Demircan-Tureyen"},
+  {name = "Jesús Lancis"},
+  {name = "Enrique Tajahuerce"},
+  {name = "Felix Lucka"},
 ]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
@@ -44,6 +50,10 @@ dependencies = [
 "User Support" = "https://github.com/obandomarcos/smart-spi-napari/issues"
 
 [project.optional-dependencies]
+# napari itself with a Qt backend, for a one-line install of a working viewer.
+all = [
+    "napari[all]",
+]
 # The devices themselves: Windows-only, needed to drive the real microscope.
 # Without these the plugin still runs against its simulated backends.
 hardware = [
@@ -81,6 +91,8 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["src"]
+# tests/ holds research scripts (training, figure generation), not the plugin.
+exclude = ["smart_spi_napari.tests", "smart_spi_napari.tests.*"]
 
 [tool.setuptools.package-data]
 "*" = ["*.yaml", "*.mplstyle"]

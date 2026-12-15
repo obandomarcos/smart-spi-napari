@@ -54,7 +54,7 @@ RECONSTRUCTION_HINTS = {
     "noisy data; lower it to trust the measurement more.",
     "dps": "Diffusion Posterior Sampling with the selected diffusion prior; "
     "resampled to the pattern size when it differs.",
-    "dds": "Decomposed Diffusion Sampling (DDNM) with the selected diffusion "
+    "dds": "Decomposed Diffusion Sampling with the selected diffusion "
     "prior; resampled to the pattern size when it differs.",
 }
 

@@ -18,6 +18,25 @@ from .matrix_cache import get_matrix
 
 ## GO TO END FOR PARAMETERS
 
+def sequency_order(matrix, side):
+    """
+    Row indices of a pattern matrix, lowest 2-D sequency first.
+
+    The sequency of a pattern is its number of sign changes along x plus
+    along y (for a Sylvester Hadamard set, whose patterns are separable Walsh
+    functions, these are the 1-D sequencies of its two factors). Ties are
+    broken by the larger of the two, then by the original index, so the
+    order grows in rings from the DC pattern. Keeping the first s rows in
+    this order samples the low spatial frequencies, where most of an image's
+    energy is, which is the usual way to subsample a Hadamard basis.
+    """
+    patterns = np.sign(np.asarray(matrix, dtype=float)).reshape(-1, side, side)
+    seq_x = (patterns[:, 0, 1:] != patterns[:, 0, :-1]).sum(axis=1)
+    seq_y = (patterns[:, 1:, 0] != patterns[:, :-1, 0]).sum(axis=1)
+    index = np.arange(patterns.shape[0])
+    return np.lexsort((index, np.maximum(seq_x, seq_y), seq_x + seq_y))
+
+
 class CSpattern:
     """
     This class creates/allocates/save 2D patterns
