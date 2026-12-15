@@ -60,6 +60,10 @@ smart-spi --simulate                  # add --noise 0.004 for detector noise,
                                       # --phantom NAME|PATH to choose the object
 ```
 
+The plugin docks as four tabs, used left to right:
+
+![The four tabs of the SMART-SPI widget: Acquisition, Patterns, Measure and Reconstruct](https://raw.githubusercontent.com/obandomarcos/smart-spi-napari/main/docs/images/interface.png)
+
 | Tab | Do | Notes |
 | --- | --- | --- |
 | **Acquisition** | **Initialize DMD** | Needed before building patterns, also simulated. |
